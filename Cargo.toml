@@ -1,0 +1,21 @@
+[package]
+name = "ecoba"
+version = "0.3.0"
+edition = "2024"
+
+[dependencies]
+eframe = "0.38.1"
+libc = "0.2.192"
+objc2-foundation = { version = "0.3.2", features = ["NSFileManager", "NSURL", "NSString", "NSError"] }
+rayon = "1.12.0"
+rfd = "0.18.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+[dev-dependencies]
+egui_kittest = { version = "0.38", features = ["eframe", "wgpu", "snapshot"] }
+tempfile = "3.27.0"
+
+[profile.release]
+lto = "thin"
+strip = true
