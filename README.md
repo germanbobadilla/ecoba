@@ -2,9 +2,23 @@
 
 A macOS disk cleanup app in Rust (egui). Short for *escoba*, Spanish for broom.
 
+## Install
+
+1. Download `ecoba.dmg` from the latest release and open it.
+2. Drag ecoba onto the Applications folder.
+3. Open ecoba. It is not notarized by Apple yet, so macOS blocks it the first
+   time: go to System Settings > Privacy & Security and click Open Anyway.
+
+Works on Apple silicon and Intel Macs, macOS 11 or later.
+
+## Build
+
     ./bundle.sh && open ecoba.app     # build and run
+    ./dmg.sh                          # build the installer, ecoba.dmg
     cargo run --release -- --scan     # list what it finds, change nothing
     cargo test
+
+## What the labels mean
 
 - **Safe**: rebuilt or downloaded again automatically.
 - **Review**: may be hard to get back.
