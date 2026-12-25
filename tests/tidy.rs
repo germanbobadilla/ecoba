@@ -373,3 +373,158 @@ fn clutter_is_exact_copies_and_installers() {
         }
     }
 }
+
+// Sweeping the same folder again and again, as people do with Downloads.
+
+const EVERY_WAY: [By; 3] = [By::Kind, By::Extension, By::Date];
+
+fn folders_in(dir: &Path) -> Vec<String> {
+    let mut all: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().into_string().unwrap())
+        .collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn a_new_file_joins_the_folder_from_the_last_sweep() {
+    for by in EVERY_WAY {
+        let home = messy();
+        home.sweep(by);
+        let folders = folders_in(&home.downloads());
+        let new = home.write("Downloads/new.pdf");
+        let out = home.sweep(by);
+        assert!(out.moved == 1 && out.errors.is_empty(), "{by:?}: {out:?}");
+        assert!(!new.exists());
+        assert_eq!(folders_in(&home.downloads()), folders, "{by:?} made another folder");
+        let together = home.downloads().join(match by {
+            By::Kind => "Documents".into(),
+            By::Extension => "PDF".into(),
+            _ => folders[0].clone(),
+        });
+        assert!(together.join("new.pdf").exists() && together.join("report.pdf").exists(), "{by:?}");
+    }
+}
+
+#[test]
+fn sweeping_a_tidy_folder_does_nothing() {
+    for by in EVERY_WAY {
+        let home = messy();
+        home.sweep(by);
+        let tidy = snapshot(&home.downloads());
+        for _ in 0..3 {
+            assert!(home.plan(by).moves.is_empty());
+            assert_eq!(home.sweep(by).moved, 0);
+        }
+        assert!(snapshot(&home.downloads()) == tidy, "{by:?} changed a tidy folder");
+        // Empty sweeps must not push the real one out of the undo list.
+        assert_eq!(undo(&home.path).unwrap().moved, MESS.len());
+    }
+}
+
+#[test]
+fn the_same_name_again_and_again_keeps_every_version() {
+    let home = Home::new();
+    for version in 1..=12 {
+        fs::write(home.downloads().join("report.pdf"), format!("version {version}")).unwrap();
+        assert_eq!(home.sweep(By::Kind).moved, 1);
+    }
+    assert_eq!(folders_in(&home.downloads()), ["Documents"]);
+    let documents = home.downloads().join("Documents");
+    let read = |name: &str| fs::read_to_string(documents.join(name)).unwrap();
+    assert_eq!((read("report.pdf"), read("report 2.pdf"), read("report 12.pdf")), ("version 1".into(), "version 2".into(), "version 12".into()));
+    let mut expected: Vec<_> = (1..=12).map(|v| format!("version {v}")).collect();
+    expected.sort();
+    assert_eq!(contents(&home.downloads()), expected);
+}
+
+#[test]
+fn a_folder_you_already_had_is_used_however_it_is_written() {
+    // macOS sees these as the same name: other case, and "á" stored as "a" plus an accent.
+    for (yours, bin) in [("documents", "Documents"), ("DOCUMENTS", "Documents"), ("Pa\u{301}ginas", "P\u{e1}ginas")] {
+        let home = Home::new();
+        home.write(&format!("Downloads/{yours}/mine.txt"));
+        home.write("Downloads/new.pdf");
+        let before = snapshot(&home.downloads());
+        let options = Tidy { bins: vec![Bin { name: bin.into(), types: "pdf".into() }], ..Default::default() };
+        let planned = plan(&home.downloads(), &home.path, By::Kind, &options, &ScanOptions::default(), later()).unwrap();
+        let out = sweep(&planned, &home.path, &ScanOptions::default()).unwrap();
+        assert!(out.moved == 1 && out.errors.is_empty(), "{yours}: {out:?}");
+        assert_eq!(folders_in(&home.downloads()).len(), 1, "{yours}: made a second folder");
+        assert!(home.downloads().join(yours).join("new.pdf").exists());
+
+        let out = undo(&home.path).unwrap();
+        assert!(out.moved == 1 && out.errors.is_empty(), "{yours}: {out:?}");
+        assert!(snapshot(&home.downloads()) == before, "{yours}: your own folder must stay");
+    }
+}
+
+#[test]
+fn undoing_a_later_sweep_leaves_the_earlier_one() {
+    let home = messy();
+    home.sweep(By::Kind);
+    let first = snapshot(&home.downloads());
+    home.write("Downloads/new.pdf");
+    home.sweep(By::Kind);
+    assert_eq!(undo(&home.path).unwrap().moved, 1);
+    fs::rename(home.downloads().join("new.pdf"), home.path.join("new.pdf")).unwrap();
+    assert!(snapshot(&home.downloads()) == first);
+}
+
+#[test]
+fn a_different_way_of_sweeping_leaves_earlier_folders_alone() {
+    let home = messy();
+    home.sweep(By::Kind);
+    let before = snapshot(&home.downloads());
+    home.write("Downloads/new.pdf");
+    home.sweep(By::Extension);
+    let after = snapshot(&home.downloads());
+    assert!(before.iter().all(|(path, content)| after.get(path) == Some(content)));
+    assert!(home.downloads().join("PDF/new.pdf").exists());
+}
+
+#[test]
+fn hundreds_of_files_all_arrive() {
+    let home = Home::new();
+    for i in 0..600 {
+        home.write(&format!("Downloads/file {i}.{}", ["pdf", "jpg", "mp3", "zip", "odd"][i % 5]));
+    }
+    let before = snapshot(&home.downloads());
+    let out = home.sweep(By::Kind);
+    assert!(out.moved == 600 && out.errors.is_empty());
+    assert_eq!(contents(&home.downloads()), contents_of(&before));
+    assert_eq!(folders_in(&home.downloads()), ["Archives", "Documents", "Images", "Music", "Other"]);
+    undo(&home.path).unwrap();
+    assert!(snapshot(&home.downloads()) == before);
+}
+
+#[test]
+fn undo_understands_another_spelling_of_the_folder() {
+    // Version 0.5.0 saved "Documents" even when the folder was "documents".
+    let home = Home::new();
+    home.write("Downloads/documents/mine.txt");
+    home.write("Downloads/new.pdf");
+    let before = snapshot(&home.downloads());
+    home.sweep(By::Kind);
+    let list = home.path.join("Library/Application Support/ecoba/sweeps.json");
+    let text = fs::read_to_string(&list).unwrap();
+    assert!(text.contains("/documents/new.pdf"));
+    fs::write(&list, text.replace("/documents/", "/Documents/")).unwrap();
+    assert_eq!(undo(&home.path).unwrap().moved, 1);
+    assert!(snapshot(&home.downloads()) == before);
+}
+
+#[test]
+fn undo_does_not_follow_a_folder_replaced_by_a_link() {
+    let home = Home::new();
+    home.write("Downloads/new.pdf");
+    home.sweep(By::Kind);
+    let documents = home.downloads().join("Documents");
+    fs::rename(&documents, home.path.join("Elsewhere")).unwrap();
+    symlink(home.path.join("Elsewhere"), &documents).unwrap();
+    assert_eq!(undo(&home.path).unwrap().moved, 0);
+    assert!(home.path.join("Elsewhere/new.pdf").exists() && documents.is_symlink());
+}

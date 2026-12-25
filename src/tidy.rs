@@ -284,6 +284,8 @@ pub fn plan(root: &Path, home: &Path, by: By, options: &Tidy, keep: &ScanOptions
             staying.push((name, "its folder's name is taken by a file or link"));
             continue;
         }
+        // A folder already there keeps its own spelling, such as "documents".
+        let folder = fs::canonicalize(&folder).unwrap_or(folder);
         let to = free_path(&folder, &name, &taken);
         taken.insert(key(&to));
         moves.push(Move { from, to, bytes: meta.blocks() * 512, id: (meta.dev(), meta.ino()) });
@@ -309,7 +311,10 @@ fn check_file(path: &Path, id: (u64, u64)) -> Result<(), String> {
     if !meta.is_file() || file_id(path) != Some(id) {
         return Err("changed since the preview".into());
     }
-    if fs::canonicalize(parent).map_err(|e| e.to_string())? != parent {
+    // Compared by identity, since one folder can be spelled in several ways.
+    let real = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    let above = parent.parent().ok_or("has no folder")?;
+    if !real(parent) || fs::canonicalize(above).map_err(|e| e.to_string())? != above {
         return Err("is reached through a link".into());
     }
     Ok(())

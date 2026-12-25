@@ -53,6 +53,8 @@ scan, select, exclude, clean and sweep paths in `src/main.rs`, and `src/tidy.rs`
   different upper and lower case, accents, spaces and newlines in names,
   look-alike folders ("target" full of photos), read-only folders, folders
   swapped between scan and clean, hostile or damaged settings.
+- Repeat things. Sweep the same folder many times, with new files in between, into
+  folders that already exist or are spelled differently, and undo each step.
 - Keep one end-to-end test that fills a fake home with precious files, scans it,
   cleans everything offered, and checks that every precious file is unchanged.
 - Each test covers one promise and is named after it.
