@@ -33,3 +33,8 @@ schedule adds `~/Library/LaunchAgents/local.ecoba.scan.plist`; choosing Off remo
 
 Nothing is selected by default, and every cleanup asks first. What is offered is
 decided in `src/scan.rs`; the deletion checks are in `src/clean.rs`.
+
+## Credits
+
+Developed by [German Bobadilla](https://germanbobadilla.com). Released under the
+[MIT license](LICENSE): build your own version and change anything you like.

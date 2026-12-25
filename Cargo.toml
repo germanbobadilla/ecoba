@@ -1,7 +1,10 @@
 [package]
 name = "ecoba"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
+authors = ["German Bobadilla"]
+license = "MIT"
+repository = "https://github.com/germanbobadilla/ecoba"
 
 [dependencies]
 eframe = "0.38.1"

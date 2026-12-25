@@ -22,6 +22,10 @@ const ROW: f32 = 58.0;
 const EVERY: [(Every, &str); 4] =
     [(Every::Off, "Off"), (Every::Day, "Daily"), (Every::Week, "Weekly"), (Every::Month, "Monthly")];
 
+/// Shown on the welcome screen as (text, address).
+pub(crate) const AUTHOR: (&str, &str) = ("German Bobadilla", "https://germanbobadilla.com");
+pub(crate) const REPO: (&str, &str) = ("github.com/germanbobadilla/ecoba", "https://github.com/germanbobadilla/ecoba");
+
 type Actions = Vec<Action>;
 
 fn page_hue(page: Page) -> Color32 {
@@ -727,6 +731,18 @@ impl Ecoba {
                 check(ui.painter(), rect.left_center() + vec2(10.0, 0.0), 1.0, true);
                 line(ui.painter(), rect.left_center() + vec2(32.0, 0.0), promise, regular(14.0), INK, rect.width() - 32.0);
             }
+        });
+
+        inside(ui, Rect::from_min_max(pos2(left.left(), left.bottom() - 40.0), left.max), |ui| {
+            let link = |ui: &mut Ui, (label, url): (&str, &str)| {
+                ui.hyperlink_to(RichText::new(label).size(13.0).color(mix(SERIES[0], INK, 0.35)), url).on_hover_text(url);
+            };
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Developed by").size(13.0).color(INK2));
+                link(ui, AUTHOR);
+            });
+            link(ui, REPO);
         });
 
         let right = Rect::from_min_max(pos2(middle, body.top()), body.max);

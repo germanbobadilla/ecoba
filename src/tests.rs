@@ -143,6 +143,30 @@ fn logo_opens_the_welcome_screen() {
 }
 
 #[test]
+fn welcome_credits_link_to_the_author_and_repo() {
+    let (_tmp, home) = fake_home();
+    let mut h = start(home);
+    step_until(&mut h, 500, |a| !a.scanning);
+    click(&mut h, "Look around first");
+    click(&mut h, "Welcome screen");
+    for (label, url) in [views::AUTHOR, views::REPO] {
+        h.get_by_label(label).click();
+        // The test window only records the request, so no browser opens.
+        let opened = (0..8).any(|_| {
+            h.step();
+            h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::OpenUrl(o) if o.url == url))
+        });
+        assert!(opened, "{label} opens {url}");
+    }
+    // The smallest window allowed: the credit must not cover the text above it.
+    h.set_size(egui::vec2(1040.0, 700.0));
+    settle(&mut h);
+    shot(&mut h, "welcome-small.png");
+    let above = h.get_by_label_contains("Short for escoba").rect().bottom() + 14.0 + 3.0 * 34.0;
+    assert!(above < h.get_by_label("Developed by").rect().top());
+}
+
+#[test]
 fn disk_map_waits_for_a_choice() {
     let (_tmp, home) = fake_home();
     let mut h = start(home.clone());
