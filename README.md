@@ -33,6 +33,9 @@ schedule adds `~/Library/LaunchAgents/local.ecoba.scan.plist`; choosing Off remo
 
 Nothing is selected by default, and every cleanup asks first. What is offered is
 decided in `src/scan.rs`; the deletion checks are in `src/clean.rs`.
+Sweeping a folder (`src/tidy.rs`) only moves files. It never overwrites or deletes one,
+and saves an undo list before it starts, in `sweeps.json` next to the settings.
+
 `tests/safety.rs` tries to make it remove things it should not. After changing what
 ecoba finds or removes, extend it with the prompt in `tests/SAFETY_PROMPT.md`.
 

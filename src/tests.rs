@@ -1,14 +1,18 @@
 use super::*;
 use egui_kittest::{Harness, kittest::Queryable};
+use ecoba::settings::Look;
 use std::{fs, time::Duration};
 
 type H = Harness<'static, Ecoba>;
 
 fn start(home: PathBuf) -> H {
-    Harness::builder()
+    let h = Harness::builder()
         .with_size(egui::vec2(1180.0, 780.0))
         .with_pixels_per_point(1.5)
-        .build_eframe(move |cc| Ecoba::new(home, None, &cc.egui_ctx))
+        .build_eframe(move |cc| Ecoba::new(home, None, &cc.egui_ctx));
+    // The test window sets its own theme after the app starts.
+    theme::set_look(&h.ctx, h.state().settings.look);
+    h
 }
 
 /// Lets animations finish.
@@ -268,6 +272,135 @@ fn colour_closes_in_as_the_scan_progresses() {
         h.run_steps(20);
         shot(&mut h, &format!("sweep-{}.png", (progress * 100.0) as u32));
     }
+}
+
+/// A messy Downloads folder with files old enough to sweep.
+fn messy_home() -> (tempfile::TempDir, PathBuf) {
+    let (tmp, home) = fake_home();
+    let names = [
+        "Screenshot 2026-11-02.png", "beach.jpg", "beach (1).jpg", "logo.svg", "invoice-0412.pdf", "contract.docx",
+        "budget.xlsx", "talk.mov", "voice memo.m4a", "fonts.zip", "Zoom.dmg", "notes.md", "export.csv", "unknown.qqq", "half.crdownload",
+    ];
+    for (i, name) in names.iter().enumerate() {
+        let text = if name.starts_with("beach") { "same photo".into() } else { format!("{name} contents") };
+        fs::write(home.join("Downloads").join(name), text.repeat(5000 * (i + 1) / if name.starts_with("beach") { i } else { 1 })).unwrap();
+    }
+    fs::write(home.join("Downloads/beach (1).jpg"), fs::read(home.join("Downloads/beach.jpg")).unwrap()).unwrap();
+    for (i, f) in fs::read_dir(home.join("Downloads")).unwrap().flatten().enumerate() {
+        let age = Duration::from_secs(86_400 * 20 * (i as u64 + 1));
+        fs::File::options().write(true).open(f.path()).unwrap().set_modified(std::time::SystemTime::now() - age).unwrap();
+    }
+    (tmp, home)
+}
+
+fn sweep_page(home: &Path, look: Look) -> H {
+    let mut settings = Settings::load(home).0;
+    (settings.scan_on_launch, settings.look) = (false, look);
+    settings.save(home).unwrap();
+    let mut h = start(home.into());
+    settle(&mut h);
+    click(&mut h, "Sweep a folder");
+    shot(&mut h, &format!("sweep-choose-{look:?}.png"));
+    assert!(h.state().sweep.root.is_none() && h.state().sweep.work.is_none(), "nothing is read before a choice");
+    click(&mut h, "Downloads");
+    step_until(&mut h, 200, |a| a.sweep.work.is_some());
+    h
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut all: Vec<_> = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn a_folder_is_previewed_swept_and_put_back() {
+    let (_tmp, home) = messy_home();
+    let downloads = home.join("Downloads");
+    let before = names_in(&downloads);
+    let mut h = sweep_page(&home, Look::Dark);
+    click(&mut h, "Show files for Images");
+    shot(&mut h, "sweep-preview.png");
+    assert_eq!(names_in(&downloads), before, "a preview moves nothing");
+
+    click(&mut h, "Include Documents");
+    click(&mut h, "Sweep 10 files");
+    step_until(&mut h, 300, |a| a.dialog == Some(Dialog::Swept));
+    h.run_steps(60);
+    shot(&mut h, "swept.png");
+    assert!(downloads.join("Images/beach.jpg").exists());
+    assert!(downloads.join("contract.docx").exists(), "a folder left out is not swept");
+    assert!(downloads.join("half.crdownload").exists());
+
+    click(&mut h, "Undo");
+    step_until(&mut h, 300, |a| a.dialog == Some(Dialog::Swept) && !a.sweep.sweeping);
+    assert_eq!(names_in(&downloads), before);
+    assert!(h.state().sweep.last.is_none());
+}
+
+#[test]
+fn a_copy_is_kept_when_its_twin_changed() {
+    let (_tmp, home) = messy_home();
+    let mut h = sweep_page(&home, Look::Light);
+    click(&mut h, "Clutter");
+    step_until(&mut h, 200, |a| !a.clutter().is_empty());
+    shot(&mut h, "clutter.png");
+    assert_eq!(h.state().clutter().len(), 2, "one copy and one installer");
+    assert!(h.state().selected.is_empty());
+    let copy = home.join("Downloads/beach (1).jpg");
+    fs::write(home.join("Downloads/beach.jpg"), "edited since").unwrap();
+    click(&mut h, "Select beach (1).jpg");
+    let ctx = h.ctx.clone();
+    h.state_mut().apply(Action::Clean(Mode::Trash), &ctx);
+    step_until(&mut h, 500, |a| a.dialog == Some(Dialog::Done));
+    assert!(h.state().report.errors[0].contains("other copy changed") && copy.exists());
+    assert!(h.state().items.is_empty(), "clutter does not leak into the scan's list");
+}
+
+#[test]
+fn people_can_make_their_own_folders() {
+    let (_tmp, home) = messy_home();
+    let mut h = sweep_page(&home, Look::Light);
+    click(&mut h, "Edit folders");
+    shot(&mut h, "sweep-edit.png");
+    click(&mut h, "Add a folder");
+    h.get_by_label("Folder 1 file types").focus();
+    settle(&mut h);
+    h.get_by_label("Folder 1 file types").type_text("qqq");
+    settle(&mut h);
+    click(&mut h, "Done editing");
+    step_until(&mut h, 200, |a| a.sweep.work.is_some());
+    assert!(h.query_by_label("Show files for New folder").is_some());
+    assert_eq!(Settings::load(&home).0.tidy.bins[0].types, "qqq", "remembered");
+}
+
+#[test]
+fn every_screen_works_in_the_light_look() {
+    let (_tmp, home) = fake_home();
+    let mut settings = Settings::load(&home).0;
+    settings.look = Look::Light;
+    settings.save(&home).unwrap();
+    let mut h = start(home);
+    step_until(&mut h, 500, |a| !a.scanning);
+    assert!(theme::is_light());
+    h.run_steps(60);
+    shot(&mut h, "light-results.png");
+    click(&mut h, "Look around first");
+    h.run_steps(60);
+    shot(&mut h, "light-overview.png");
+    let app = h.state_mut();
+    (app.scanning, app.progress, app.scans) = (true, 0.6, 9);
+    h.run_steps(20);
+    shot(&mut h, "light-scanning.png");
+    h.state_mut().scanning = false;
+    h.run_steps(60);
+    click(&mut h, "Developer caches");
+    shot(&mut h, "light-list.png");
+    click(&mut h, "Settings");
+    h.run_steps(30);
+    shot(&mut h, "light-settings.png");
+    click(&mut h, "Welcome screen");
+    shot(&mut h, "light-welcome.png");
 }
 
 #[test]

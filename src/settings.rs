@@ -1,10 +1,18 @@
 //! User preferences, saved as JSON in the app's support folder.
-use crate::{clean::Mode, scan::Group, schedule::Schedule};
+use crate::{clean::Mode, scan::Group, schedule::Schedule, tidy::Tidy};
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
     path::{Path, PathBuf},
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Look {
+    Dark,
+    Light,
+    /// Follows macOS.
+    Auto,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -15,6 +23,8 @@ pub struct Settings {
     pub scan_on_launch: bool,
     pub schedule: Schedule,
     pub default_mode: Mode,
+    pub tidy: Tidy,
+    pub look: Look,
     pub animations: bool,
     /// Strength of the background colour, 0 to 1.
     pub color: f32,
@@ -74,6 +84,8 @@ impl Default for Settings {
             scan_on_launch: true,
             schedule: Schedule::default(),
             default_mode: Mode::Trash,
+            tidy: Tidy::default(),
+            look: Look::Dark,
             animations: true,
             color: 0.7,
         }

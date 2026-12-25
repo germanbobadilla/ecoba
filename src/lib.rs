@@ -4,3 +4,4 @@ pub mod scan;
 pub mod schedule;
 pub mod settings;
 pub mod size;
+pub mod tidy;

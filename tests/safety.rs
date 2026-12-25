@@ -605,7 +605,7 @@ fn scanning_changes_nothing() {
 fn only_clean_rs_removes_files() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let risky = [
-        "remove_file", "remove_dir", "trashItem", "removeItem", "fs::rename", "fs::write", "fs::copy", "set_len",
+        "remove_file", "remove_dir", "renamex_np(", "trashItem", "removeItem", "fs::rename", "fs::write", "fs::copy", "set_len",
         "set_permissions", "File::create", "OpenOptions", "unlink", "Command::new",
     ];
     let allowed = [
@@ -614,10 +614,16 @@ fn only_clean_rs_removes_files() {
         ("schedule.rs", "fs::write(&file, plist)"),
         ("schedule.rs", "fs::remove_file(&file)"),
         ("schedule.rs", "Command::new(\"/bin/launchctl\")"),
+        // Sweeping saves its undo list, and removes only folders that are empty.
+        ("tidy.rs", "fs::write(&temp,"),
+        ("tidy.rs", "fs::rename(temp, file)"),
+        ("tidy.rs", "fs::remove_dir(folder)"),
+        ("tidy.rs", "libc::RENAME_EXCL"),
         ("scan.rs", "Command::new(\"git\")"),
         ("main.rs", "Command::new(\"/usr/bin/open\")"),
     ];
-    for entry in fs::read_dir(src).unwrap().flatten() {
+    let files = [src.clone(), src.join("views")].into_iter().flat_map(|d| fs::read_dir(d).unwrap().flatten());
+    for entry in files.filter(|e| e.path().is_file()) {
         let name = entry.file_name().into_string().unwrap();
         if name == "clean.rs" || name == "tests.rs" {
             continue;

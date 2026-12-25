@@ -11,10 +11,12 @@ use ecoba::{
     clean::Mode,
     scan::{Group, Item, Safety},
     schedule::Every,
-    settings::{PERSONAL, Settings},
+    settings::{Look, PERSONAL, Settings},
     size::{Node, human},
 };
 use std::path::{Path, PathBuf};
+
+mod sweeping;
 
 const SIDEBAR: f32 = 272.0;
 const ROW: f32 = 58.0;
@@ -31,7 +33,8 @@ type Actions = Vec<Action>;
 fn page_hue(page: Page) -> Color32 {
     match page {
         Page::Overview => Color32::from_rgb(20, 116, 140),
-        Page::Group(g) => mix(group_color(g), BASE, 0.25),
+        Page::Group(g) => mix(group_color(g), base(), 0.25),
+        Page::Sweep => Color32::from_rgb(58, 88, 168),
         Page::Map => Color32::from_rgb(38, 122, 92),
         Page::Settings => Color32::from_rgb(74, 96, 116),
     }
@@ -41,6 +44,7 @@ fn page_icon(page: Page) -> Icon {
     match page {
         Page::Overview => Icon::Overview,
         Page::Group(g) => Icon::Group(g),
+        Page::Sweep => Icon::Broom,
         Page::Map => Icon::Map,
         Page::Settings => Icon::Settings,
     }
@@ -63,18 +67,18 @@ fn inside<R>(ui: &mut Ui, rect: Rect, add: impl FnOnce(&mut Ui) -> R) -> R {
 
 fn title(ui: &mut Ui, heading: &str, about: &str) {
     ui.label(RichText::new(heading).font(display(28.0)));
-    ui.label(RichText::new(about).color(INK2));
+    ui.label(RichText::new(about).color(ink2()));
 }
 
 fn hero(ui: &Ui, center: Pos2, bytes: u64, size: f32) {
     let (number, unit) = split(bytes);
     let p = ui.painter();
-    let n = p.layout_no_wrap(number, display(size), INK);
-    let u = p.layout_no_wrap(unit, display(size * 0.38), INK2);
+    let n = p.layout_no_wrap(number, display(size), ink());
+    let u = p.layout_no_wrap(unit, display(size * 0.38), ink2());
     let left = center.x - (n.size().x + u.size().x + 6.0) / 2.0;
     let (nw, nh, uh) = (n.size().x, n.size().y, u.size().y);
-    p.galley(pos2(left, center.y - nh / 2.0), n, INK);
-    p.galley(pos2(left + nw + 6.0, center.y + nh / 2.0 - uh - size * 0.13), u, INK2);
+    p.galley(pos2(left, center.y - nh / 2.0), n, ink());
+    p.galley(pos2(left + nw + 6.0, center.y + nh / 2.0 - uh - size * 0.13), u, ink2());
 }
 
 impl Ecoba {
@@ -98,11 +102,11 @@ impl Ecoba {
         }
 
         let side = Rect::from_min_size(full.min, vec2(SIDEBAR, full.height()));
-        ui.painter().rect_filled(side, 0.0, Color32::from_black_alpha(56));
+        ui.painter().rect_filled(side, 0.0, shade(56));
         inside(ui, side.shrink2(vec2(14.0, 0.0)), |ui| self.sidebar(ui, act));
 
         let mut body = Rect::from_min_max(pos2(side.right() + 32.0, full.top() + 40.0), full.max - vec2(32.0, 24.0));
-        if self.cleaning || (!self.selected.is_empty() && !matches!(self.page, Page::Map | Page::Settings)) {
+        if self.cleaning || (self.chosen().next().is_some() && !matches!(self.page, Page::Map | Page::Settings)) {
             let bar = Rect::from_min_max(pos2(body.left(), body.bottom() - 60.0), body.max);
             self.action_bar(ui, bar, act);
             body.max.y = bar.top() - 14.0;
@@ -111,7 +115,7 @@ impl Ecoba {
             let row = Rect::from_min_size(body.min, vec2(body.width(), 32.0));
             inside(ui, row, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("⚠ {w}")).color(WARN));
+                    ui.label(RichText::new(format!("⚠ {w}")).color(warn()));
                     if button(ui, "Dismiss", Kind::Quiet).clicked() {
                         self.warning = None;
                     }
@@ -122,6 +126,7 @@ impl Ecoba {
         inside(ui, body, |ui| match self.page {
             Page::Overview => self.overview(ui, body, act),
             Page::Group(g) => self.group_page(ui, g, act),
+            Page::Sweep => self.sweep_page(ui, body, act),
             Page::Map => self.map_page(ui, body, act),
             Page::Settings => self.settings_page(ui, act),
         });
@@ -152,7 +157,7 @@ impl Ecoba {
         let h = ui.ctx().animate_bool_responsive(r.id.with("hover"), r.hovered() || r.has_focus());
         ui.painter().rect_filled(mark, 9.0, glass((12.0 * h) as u8));
         logo(ui.painter(), mark.left_center() + vec2(24.0, 0.0), 14.0);
-        text(ui.painter(), mark.left_center() + vec2(48.0, 0.0), Align2::LEFT_CENTER, "ecoba", display(21.0), INK);
+        text(ui.painter(), mark.left_center() + vec2(48.0, 0.0), Align2::LEFT_CENTER, "ecoba", display(21.0), ink());
         if r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Welcome screen").clicked() {
             act.push(Action::ShowWelcome);
         }
@@ -165,21 +170,22 @@ impl Ecoba {
             self.nav(ui, Page::Group(g), g.title(), (n > 0).then_some(bytes), act);
         }
         ui.add_space(12.0);
+        self.nav(ui, Page::Sweep, "Sweep a folder", None, act);
         self.nav(ui, Page::Map, "Disk map", None, act);
         self.nav(ui, Page::Settings, "Settings", None, act);
 
         let Some((total, free)) = self.space else { return };
         let card = Rect::from_min_max(pos2(ui.max_rect().left(), ui.max_rect().bottom() - 88.0), ui.max_rect().max - vec2(0.0, 14.0));
         let p = ui.painter();
-        p.rect_filled(card, 12.0, glass(12));
+        p.rect_filled(card, 12.0, theme::card(0.0));
         let inner = card.shrink(14.0);
-        text(p, inner.left_top(), Align2::LEFT_TOP, format!("{} free", human(free)), semibold(14.0), INK);
+        text(p, inner.left_top(), Align2::LEFT_TOP, format!("{} free", human(free)), semibold(14.0), ink());
         let used = 1.0 - free as f32 / total.max(1) as f32;
         let track = Rect::from_min_size(inner.left_top() + vec2(0.0, 24.0), vec2(inner.width(), 6.0));
         p.rect_filled(track, 3.0, glass(28));
-        let fill = if used > 0.9 { DANGER } else if used > 0.8 { WARN } else { INK2 };
+        let fill = if used > 0.9 { DANGER } else if used > 0.8 { warn() } else { ink2() };
         p.rect_filled(Rect::from_min_size(track.min, vec2(track.width() * used, 6.0)), 3.0, fill);
-        text(p, inner.left_bottom(), Align2::LEFT_BOTTOM, format!("{:.0}% of {} used", used * 100.0, human(total)), regular(11.5), INK2);
+        text(p, inner.left_bottom(), Align2::LEFT_BOTTOM, format!("{:.0}% of {} used", used * 100.0, human(total)), regular(11.5), ink2());
     }
 
     fn nav(&self, ui: &mut Ui, page: Page, label: &str, bytes: Option<u64>, act: &mut Actions) {
@@ -190,11 +196,11 @@ impl Ecoba {
         let h = ui.ctx().animate_bool_responsive(r.id.with("hover"), r.hovered() || r.has_focus());
         let p = ui.painter();
         p.rect_filled(rect, 9.0, glass((28.0 * t + 12.0 * h * (1.0 - t)) as u8));
-        icon(p, rect.left_center() + vec2(20.0, 0.0), page_icon(page), mix(INK2, INK, t));
+        icon(p, rect.left_center() + vec2(20.0, 0.0), page_icon(page), mix(ink2(), ink(), t));
         let room = rect.width() - if bytes.is_some() { 38.0 + 66.0 } else { 48.0 };
-        line(p, rect.left_center() + vec2(38.0, 0.0), label, if on { semibold(13.0) } else { regular(13.0) }, mix(INK2, INK, t.max(h)), room);
+        line(p, rect.left_center() + vec2(38.0, 0.0), label, if on { semibold(13.0) } else { regular(13.0) }, mix(ink2(), ink(), t.max(h)), room);
         if let Some(b) = bytes {
-            text(p, rect.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, human(b), regular(11.5), INK2);
+            text(p, rect.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, human(b), regular(11.5), ink2());
         }
         if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
             act.push(Action::Go(page));
@@ -221,7 +227,7 @@ impl Ecoba {
             .iter()
             .map(|(l, k)| {
                 let (f, pad) = if *k == Kind::Quiet { (semibold(13.0), 28.0) } else { (semibold(14.0), 44.0) };
-                ui.painter().layout_no_wrap((*l).into(), f, INK).size().x + pad
+                ui.painter().layout_no_wrap((*l).into(), f, ink()).size().x + pad
             })
             .sum::<f32>()
             + 10.0 * options.len().saturating_sub(1) as f32;
@@ -287,7 +293,7 @@ impl Ecoba {
             for i in 0..40 {
                 let t = i as f32 / 40.0;
                 let a = head + t * 0.32;
-                arc(p, center, radius + 13.0, 3.0, a, a + 0.008, INK.gamma_multiply(t * t));
+                arc(p, center, radius + 13.0, 3.0, a, a + 0.008, ink().gamma_multiply(t * t));
             }
             if self.settings.animations {
                 ctx.request_repaint();
@@ -313,8 +319,8 @@ impl Ecoba {
         };
         hero(ui, center - vec2(0.0, 16.0), shown, radius * 0.40);
         let p = ui.painter();
-        text(p, center + vec2(0.0, radius * 0.24), Align2::CENTER_CENTER, small, semibold(15.0), INK);
-        text(p, center + vec2(0.0, radius * 0.24 + 22.0), Align2::CENTER_CENTER, extra, regular(13.0), INK2);
+        text(p, center + vec2(0.0, radius * 0.24), Align2::CENTER_CENTER, small, semibold(15.0), ink());
+        text(p, center + vec2(0.0, radius * 0.24 + 22.0), Align2::CENTER_CENTER, extra, regular(13.0), ink2());
         if let Some(g) = hovered {
             ctx.set_cursor_icon(CursorIcon::PointingHand);
             if r.clicked() {
@@ -331,14 +337,14 @@ impl Ecoba {
         let hot = ui.ctx().animate_bool_responsive(r.id, r.hovered() || r.has_focus());
         let p = ui.painter();
         let rect = rect.translate(vec2(0.0, -2.0 * hot));
-        p.rect_filled(rect, 14.0, glass((13.0 + 13.0 * hot) as u8));
+        p.rect_filled(rect, 14.0, theme::card(hot));
         p.rect_stroke(rect, 14.0, Stroke::new(1.0, glass((14.0 + 26.0 * hot) as u8)), StrokeKind::Inside);
         let tile = Rect::from_center_size(rect.left_center() + vec2(40.0, 0.0), egui::Vec2::splat(42.0));
         p.rect_filled(tile, 12.0, group_color(g));
         icon(p, tile.center(), Icon::Group(g), Color32::WHITE);
         let x = tile.right() + 16.0;
         let y = rect.center().y;
-        line(p, pos2(x, y - 11.0), g.title(), semibold(14.5), INK, rect.right() - x - 110.0);
+        line(p, pos2(x, y - 11.0), g.title(), semibold(14.5), ink(), rect.right() - x - 110.0);
         let (_, safe) = self.total(|i| i.group == g && i.safety == Safety::Safe);
         let detail = match g {
             _ if n == 0 && self.scanning => "Looking…".into(),
@@ -348,9 +354,9 @@ impl Ecoba {
             Group::Managed => format!("{}, for information", plural(n)),
             _ => format!("{}, {} safe", plural(n), human(safe)),
         };
-        line(p, pos2(x, y + 11.0), &detail, regular(12.5), INK2, rect.right() - x - 110.0);
+        line(p, pos2(x, y + 11.0), &detail, regular(12.5), ink2(), rect.right() - x - 110.0);
         if n > 0 {
-            text(p, rect.right_center() - vec2(18.0, 0.0), Align2::RIGHT_CENTER, human(bytes), display(19.0), INK);
+            text(p, rect.right_center() - vec2(18.0, 0.0), Align2::RIGHT_CENTER, human(bytes), display(19.0), ink());
         }
         if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
             act.push(Action::Go(Page::Group(g)));
@@ -398,7 +404,7 @@ impl Ecoba {
                 _ => "Nothing found here",
             };
             ui.add_space(80.0);
-            ui.vertical_centered(|ui| ui.label(RichText::new(message).font(semibold(16.0)).color(INK2)));
+            ui.vertical_centered(|ui| ui.label(RichText::new(message).font(semibold(16.0)).color(ink2())));
             return;
         }
         ui.spacing_mut().item_spacing.y = 4.0;
@@ -419,13 +425,13 @@ impl Ecoba {
         r.widget_info(|| WidgetInfo::selected(Role::CheckBox, selectable, on, format!("Select {}", item.name)));
         let p = ui.painter();
         let hot = ui.rect_contains_pointer(rect) || r.has_focus();
-        p.rect_filled(rect, 10.0, glass(if on { 26 } else if hot { 18 } else { 9 }));
+        p.rect_filled(rect, 10.0, theme::card(if on { 1.0 } else if hot { 0.6 } else { 0.0 }));
         if item.safety != Safety::Advice {
             let t = ui.ctx().animate_bool_responsive(r.id, on);
             check(p, rect.left_center() + vec2(24.0, 0.0), t, selectable);
         }
         let right = menu.left() - 12.0;
-        text(p, pos2(right, rect.center().y), Align2::RIGHT_CENTER, human(item.bytes), semibold(14.5), INK);
+        text(p, pos2(right, rect.center().y), Align2::RIGHT_CENTER, human(item.bytes), semibold(14.5), ink());
         let bar = Rect::from_min_size(pos2(right - 190.0, rect.center().y - 3.0), vec2(108.0, 6.0));
         p.rect_filled(bar, 3.0, glass(16));
         let w = (bar.width() * item.bytes as f32 / largest as f32).max(6.0);
@@ -433,8 +439,8 @@ impl Ecoba {
         status(p, pos2(bar.left() - 92.0, rect.center().y), item.safety);
         let x = rect.left() + 48.0;
         let room = bar.left() - 110.0 - x;
-        line(p, pos2(x, rect.center().y - 10.0), &item.name, semibold(13.5), INK, room);
-        line(p, pos2(x, rect.center().y + 10.0), &item.note, regular(12.0), INK2, room);
+        line(p, pos2(x, rect.center().y - 10.0), &item.name, semibold(13.5), ink(), room);
+        line(p, pos2(x, rect.center().y + 10.0), &item.note, regular(12.0), ink2(), room);
 
         let mut options = |ui: &mut Ui| {
             for (label, action) in [
@@ -454,7 +460,7 @@ impl Ecoba {
             ui.painter().rect_filled(menu, 8.0, glass(30));
         }
         for dx in [-5.0, 0.0, 5.0] {
-            ui.painter().circle_filled(menu.center() + vec2(dx, 0.0), 1.6, INK2);
+            ui.painter().circle_filled(menu.center() + vec2(dx, 0.0), 1.6, ink2());
         }
         egui::Popup::menu(&dots).show(&mut options);
         r.context_menu(&mut options);
@@ -466,25 +472,26 @@ impl Ecoba {
 
     fn action_bar(&self, ui: &mut Ui, rect: Rect, act: &mut Actions) {
         let p = ui.painter();
-        p.rect_filled(rect, 16.0, PANEL);
+        p.rect_filled(rect, 16.0, panel());
         p.rect_stroke(rect, 16.0, Stroke::new(1.0, glass(30)), StrokeKind::Inside);
         if self.cleaning {
             let (done, total) = (self.report.done, self.report.total.max(1));
-            text(p, rect.left_center() + vec2(22.0, 0.0), Align2::LEFT_CENTER, format!("Cleaning {done} of {total}"), semibold(14.0), INK);
+            text(p, rect.left_center() + vec2(22.0, 0.0), Align2::LEFT_CENTER, format!("Cleaning {done} of {total}"), semibold(14.0), ink());
             let track = Rect::from_min_max(pos2(rect.left() + 190.0, rect.center().y - 4.0), pos2(rect.right() - 24.0, rect.center().y + 4.0));
             p.rect_filled(track, 4.0, glass(24));
             let t = ui.ctx().animate_value_with_time(Id::unique("cleaning"), done as f32 / total as f32, 0.2);
-            p.rect_filled(Rect::from_min_size(track.min, vec2(track.width() * t, 8.0)), 4.0, INK);
+            p.rect_filled(Rect::from_min_size(track.min, vec2(track.width() * t, 8.0)), 4.0, ink());
             return;
         }
         let (n, bytes) = self.chosen().fold((0, 0), |(n, b), i| (n + 1, b + i.bytes));
-        text(p, rect.left_center() + vec2(22.0, 0.0), Align2::LEFT_CENTER, format!("{} selected, {}", plural(n), human(bytes)), semibold(14.5), INK);
+        text(p, rect.left_center() + vec2(22.0, 0.0), Align2::LEFT_CENTER, format!("{} selected, {}", plural(n), human(bytes)), semibold(14.5), ink());
         let inner = rect.shrink2(vec2(12.0, 0.0));
         ui.scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::right_to_left(Align::Center)), |ui| {
             if self.busy() {
                 ui.disable();
             }
-            if button(ui, "Delete permanently…", Kind::Danger).clicked() {
+            // Clutter is the user's own files, which only go to the Trash.
+            if self.page != Page::Sweep && button(ui, "Delete permanently…", Kind::Danger).clicked() {
                 act.push(Action::Show(Dialog::Confirm(Mode::Delete)));
             }
             if button(ui, "Move to Trash…", Kind::Primary).clicked() {
@@ -536,7 +543,7 @@ impl Ecoba {
                 act.push(Action::RefreshMap);
             }
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
-            line(ui.painter(), rect.left_center() + vec2(8.0, 0.0), &disk_label(&self.map_path), regular(13.0), INK2, rect.width() - 8.0);
+            line(ui.painter(), rect.left_center() + vec2(8.0, 0.0), &disk_label(&self.map_path), regular(13.0), ink2(), rect.width() - 8.0);
         });
         let area = Rect::from_min_max(pos2(body.left(), ui.cursor().top() + 8.0), body.max);
         let split_x = area.left() + area.width() * 0.56;
@@ -551,7 +558,7 @@ impl Ecoba {
                 let a = now * (0.35 - i as f32 * 0.06);
                 arc(ui.painter(), center, radius * (0.42 + i as f32 * 0.16), radius * 0.09, a, a + 0.55, glass(22));
             }
-            text(ui.painter(), center, Align2::CENTER_CENTER, "Measuring…", semibold(16.0), INK);
+            text(ui.painter(), center, Align2::CENTER_CENTER, "Measuring…", semibold(16.0), ink());
             if self.settings.animations {
                 ctx.request_repaint();
             }
@@ -583,8 +590,8 @@ impl Ecoba {
                     p.rect_filled(rect, 8.0, glass(if hot { 22 } else { 0 }));
                     p.circle_filled(rect.left_center() + vec2(14.0, 0.0), 5.0, slice_color(i));
                     let label = if child.is_dir { format!("{}/", child.name) } else { child.name.clone() };
-                    line(p, rect.left_center() + vec2(30.0, 0.0), &label, regular(13.5), INK, rect.width() - 130.0);
-                    text(p, rect.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, human(child.usage.bytes), semibold(13.0), INK);
+                    line(p, rect.left_center() + vec2(30.0, 0.0), &label, regular(13.5), ink(), rect.width() - 130.0);
+                    text(p, rect.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, human(child.usage.bytes), semibold(13.0), ink());
                     r.context_menu(|ui| {
                         if ui.button("Show in Finder").clicked() {
                             act.push(Action::Reveal(child.path.clone()));
@@ -611,12 +618,12 @@ impl Ecoba {
         if name.chars().count() > 20 {
             name = name.chars().take(19).chain(['…']).collect();
         }
-        text(p, center + vec2(0.0, core * 0.38), Align2::CENTER_CENTER, name, semibold(12.5), INK);
+        text(p, center + vec2(0.0, core * 0.38), Align2::CENTER_CENTER, name, semibold(12.5), ink());
         if up.is_some() && on_core {
-            text(p, center - vec2(0.0, core * 0.58), Align2::CENTER_CENTER, "Go back", regular(11.5), INK2);
+            text(p, center - vec2(0.0, core * 0.58), Align2::CENTER_CENTER, "Go back", regular(11.5), ink2());
         }
         if node.usage.unreadable > 0 {
-            text(p, chart.left_bottom(), Align2::LEFT_BOTTOM, "Some files are private to macOS and not counted.", regular(11.5), INK2);
+            text(p, chart.left_bottom(), Align2::LEFT_BOTTOM, "Some files are private to macOS and not counted.", regular(11.5), ink2());
         }
         if hovered.is_some() || (on_core && up.is_some()) {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -699,6 +706,9 @@ impl Ecoba {
                 });
             });
             section(ui, "Appearance", |ui| {
+                setting(ui, "Look", "", |ui| {
+                    segmented(ui, &mut s.look, &[(Look::Dark, "Dark"), (Look::Light, "Light"), (Look::Auto, "Match my Mac")]);
+                });
                 setting(ui, "Animations", "", |ui| {
                     toggle(ui, &mut s.animations, "Animations");
                 });
@@ -717,7 +727,7 @@ impl Ecoba {
                 if button(ui, "Show welcome screen", Kind::Quiet).clicked() {
                     act.push(Action::ShowWelcome);
                 }
-                ui.label(RichText::new("Restoring keeps your Always keep list.").color(INK2).size(12.0));
+                ui.label(RichText::new("Restoring keeps your Always keep list.").color(ink2()).size(12.0));
             });
             ui.add_space(20.0);
         });
@@ -741,22 +751,22 @@ impl Ecoba {
         logo(p, mark, 66.0);
         inside(ui, Rect::from_min_max(pos2(left.left(), mark.y + 104.0), left.max), |ui| {
             ui.label(RichText::new("Welcome to ecoba").font(display(34.0)));
-            ui.label(RichText::new("Short for escoba, Spanish for broom. It finds what is filling up your Mac and helps you sweep it out.").size(15.0).color(INK2));
+            ui.label(RichText::new("Short for escoba, Spanish for broom. It finds what is filling up your Mac and helps you sweep it out.").size(15.0).color(ink2()));
             ui.add_space(14.0);
             for promise in ["Nothing is removed until you confirm it", "Your own files only ever go to the Trash", "Everything stays on this Mac"] {
                 let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
                 check(ui.painter(), rect.left_center() + vec2(10.0, 0.0), 1.0, true);
-                line(ui.painter(), rect.left_center() + vec2(32.0, 0.0), promise, regular(14.0), INK, rect.width() - 32.0);
+                line(ui.painter(), rect.left_center() + vec2(32.0, 0.0), promise, regular(14.0), ink(), rect.width() - 32.0);
             }
         });
 
         inside(ui, Rect::from_min_max(pos2(left.left(), left.bottom() - 40.0), left.max), |ui| {
             let link = |ui: &mut Ui, (label, url): (&str, &str)| {
-                ui.hyperlink_to(RichText::new(label).size(13.0).color(mix(SERIES[0], INK, 0.35)), url).on_hover_text(url);
+                ui.hyperlink_to(RichText::new(label).size(13.0).color(mix(SERIES[0], ink(), 0.35)), url).on_hover_text(url);
             };
             ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Developed by").size(13.0).color(INK2));
+                ui.label(RichText::new("Developed by").size(13.0).color(ink2()));
                 link(ui, AUTHOR);
             });
             link(ui, REPO);
@@ -778,7 +788,7 @@ impl Ecoba {
                             }
                         });
                     }
-                    ui.label(RichText::new("macOS may ask you to allow access to these.").size(12.0).color(INK2));
+                    ui.label(RichText::new("macOS may ask you to allow access to these.").size(12.0).color(ink2()));
                     ui.add_space(8.0);
                 });
                 section(ui, "If you write code", |ui| {
@@ -800,7 +810,7 @@ impl Ecoba {
         inside(ui, Rect::from_min_max(pos2(right.left(), right.bottom() - 40.0), right.max), |ui| {
             let row = ui.max_rect();
             if let Some(w) = &self.warning {
-                line(ui.painter(), row.left_center(), &format!("⚠ {w}"), regular(12.5), WARN, row.width() - 300.0);
+                line(ui.painter(), row.left_center(), &format!("⚠ {w}"), regular(12.5), warn(), row.width() - 300.0);
             }
             let (scan, close) = if before.welcomed { ("Scan now", "Close") } else { ("Start first scan", "Not now") };
             buttons(ui, |ui| {
@@ -823,18 +833,19 @@ impl Ecoba {
         if t < 1.0 {
             ctx.request_repaint();
         }
-        let frame = Frame::new().fill(PANEL).stroke(Stroke::new(1.0, glass(30))).corner_radius(20).inner_margin(28).shadow(egui::Shadow {
+        let frame = Frame::new().fill(panel()).stroke(Stroke::new(1.0, glass(30))).corner_radius(20).inner_margin(28).shadow(egui::Shadow {
             offset: [0, 18],
             blur: 60,
             spread: 0,
-            color: Color32::from_black_alpha(150),
+            color: Color32::from_black_alpha(if is_light() { 70 } else { 150 }),
         });
-        let modal = egui::Modal::new(Id::unique("dialog")).frame(frame).backdrop_color(Color32::from_black_alpha(140)).show(ctx, |ui| {
+        let modal = egui::Modal::new(Id::unique("dialog")).frame(frame).backdrop_color(Color32::from_black_alpha(if is_light() { 80 } else { 140 })).show(ctx, |ui| {
             ui.set_width(520.0);
             match dialog {
                 Dialog::Results => self.results(ui, t, act),
                 Dialog::Confirm(mode) => self.confirm(ui, mode, act),
                 Dialog::Done => self.done(ui, t, act),
+                Dialog::Swept => self.swept(ui, t, act),
             }
         });
         if modal.should_close() {
@@ -846,11 +857,11 @@ impl Ecoba {
         let (count, all) = self.total(|_| true);
         let (safe_count, safe) = self.total(|i| i.safety == Safety::Safe);
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new("Scan complete").font(semibold(15.0)).color(INK2));
+            ui.label(RichText::new("Scan complete").font(semibold(15.0)).color(ink2()));
             let (rect, _) = ui.allocate_exact_size(vec2(520.0, 76.0), Sense::hover());
             hero(ui, rect.center(), (safe as f64 * t as f64) as u64, 62.0);
             ui.label(RichText::new(if safe_count > 0 { "safe to clean" } else { "Nothing safe to clean right now" }).font(semibold(16.0)));
-            ui.label(RichText::new(format!("{} found in total, {}", human(all), plural(count))).color(INK2));
+            ui.label(RichText::new(format!("{} found in total, {}", human(all), plural(count))).color(ink2()));
         });
         ui.add_space(12.0);
         let (track, _) = ui.allocate_exact_size(vec2(520.0, 14.0), Sense::hover());
@@ -874,9 +885,9 @@ impl Ecoba {
             let p = ui.painter();
             p.rect_filled(rect, 8.0, glass(if r.hovered() || r.has_focus() { 20 } else { 0 }));
             p.circle_filled(rect.left_center() + vec2(14.0, 0.0), 5.0, group_color(g));
-            text(p, rect.left_center() + vec2(30.0, 0.0), Align2::LEFT_CENTER, g.title(), regular(14.0), INK);
-            text(p, rect.right_center() - vec2(110.0, 0.0), Align2::RIGHT_CENTER, plural(n), regular(12.5), INK2);
-            text(p, rect.right_center() - vec2(12.0, 0.0), Align2::RIGHT_CENTER, human(bytes), semibold(14.0), INK);
+            text(p, rect.left_center() + vec2(30.0, 0.0), Align2::LEFT_CENTER, g.title(), regular(14.0), ink());
+            text(p, rect.right_center() - vec2(110.0, 0.0), Align2::RIGHT_CENTER, plural(n), regular(12.5), ink2());
+            text(p, rect.right_center() - vec2(12.0, 0.0), Align2::RIGHT_CENTER, human(bytes), semibold(14.0), ink());
             if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                 act.push(Action::CloseDialog);
                 act.push(Action::Go(Page::Group(g)));
@@ -902,23 +913,23 @@ impl Ecoba {
         ui.label(RichText::new(match mode {
             Mode::Delete => "This cannot be undone.",
             Mode::Trash => "Space is freed once you empty the Trash.",
-        }).color(INK2));
+        }).color(ink2()));
         if mode == Mode::Delete && self.chosen().any(|i| i.safety == Safety::Personal) {
-            ui.label(RichText::new("Your own files go to the Trash instead.").color(INK2));
+            ui.label(RichText::new("Your own files go to the Trash instead.").color(ink2()));
         }
         let review = self.chosen().filter(|i| i.safety == Safety::Review).count();
         if review > 0 {
-            ui.label(RichText::new(format!("⚠ {} marked Review may be hard to get back.", plural(review))).color(WARN));
+            ui.label(RichText::new(format!("⚠ {} marked Review may be hard to get back.", plural(review))).color(warn()));
         }
         ui.add_space(8.0);
-        Frame::new().fill(Color32::from_black_alpha(70)).corner_radius(12).inner_margin(12).show(ui, |ui| {
+        Frame::new().fill(shade(70)).corner_radius(12).inner_margin(12).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let chosen: Vec<&Item> = self.chosen().collect();
             ScrollArea::vertical().max_height(230.0).show_rows(ui, 26.0, chosen.len(), |ui, range| {
                 for i in &chosen[range] {
                     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width() - 12.0, 26.0), Sense::hover());
-                    line(ui.painter(), rect.left_center(), &i.name, regular(13.0), INK, rect.width() - 90.0);
-                    text(ui.painter(), rect.right_center(), Align2::RIGHT_CENTER, human(i.bytes), regular(13.0), INK2);
+                    line(ui.painter(), rect.left_center(), &i.name, regular(13.0), ink(), rect.width() - 90.0);
+                    text(ui.painter(), rect.right_center(), Align2::RIGHT_CENTER, human(i.bytes), regular(13.0), ink2());
                     r.on_hover_text(i.path.display().to_string());
                 }
             });
@@ -953,27 +964,27 @@ impl Ecoba {
                 arc(p, c, 62.0, 10.0, 0.0, 1.0, glass(16));
                 arc(p, c, 62.0, 10.0, 0.0, t, SERIES[2]);
                 let k = ((t - 0.4) / 0.6).clamp(0.0, 1.0);
-                p.line(vec![c + vec2(-20.0, 1.0) * k, c + vec2(-6.0, 15.0) * k, c + vec2(21.0, -15.0) * k], Stroke::new(6.0, INK));
+                p.line(vec![c + vec2(-20.0, 1.0) * k, c + vec2(-6.0, 15.0) * k, c + vec2(21.0, -15.0) * k], Stroke::new(6.0, ink()));
             } else {
-                text(p, c, Align2::CENTER_CENTER, "Nothing was removed", display(24.0), INK);
+                text(p, c, Align2::CENTER_CENTER, "Nothing was removed", display(24.0), ink());
             }
             if report.deleted > 0 {
                 ui.label(RichText::new(format!("{} deleted", human(report.deleted))).font(display(26.0)));
             }
             if report.trashed > 0 {
                 ui.label(RichText::new(format!("{} moved to the Trash", human(report.trashed))).font(display(if report.deleted > 0 { 18.0 } else { 26.0 })));
-                ui.label(RichText::new("Empty the Trash to free the space.").color(INK2));
+                ui.label(RichText::new("Empty the Trash to free the space.").color(ink2()));
             }
             if let Some((_, free)) = self.space {
-                ui.label(RichText::new(format!("{} free now", human(free))).color(INK2));
+                ui.label(RichText::new(format!("{} free now", human(free))).color(ink2()));
             }
         });
         if !report.errors.is_empty() {
             ui.add_space(8.0);
-            ui.label(RichText::new(format!("⚠ {} not fully cleaned", plural(report.errors.len()))).font(semibold(14.0)).color(WARN));
+            ui.label(RichText::new(format!("⚠ {} not fully cleaned", plural(report.errors.len()))).font(semibold(14.0)).color(warn()));
             ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
                 for e in &report.errors {
-                    ui.label(RichText::new(e).color(INK2));
+                    ui.label(RichText::new(e).color(ink2()));
                 }
             });
         }
@@ -1002,14 +1013,14 @@ fn place(ui: &mut Ui, rect: Rect, name: &str, about: &str, symbol: Icon, color: 
     let hot = ui.ctx().animate_bool_responsive(r.id, r.hovered() || r.has_focus());
     let p = ui.painter();
     let rect = rect.translate(vec2(0.0, -2.0 * hot));
-    p.rect_filled(rect, 14.0, glass((13.0 + 13.0 * hot) as u8));
+    p.rect_filled(rect, 14.0, theme::card(hot));
     p.rect_stroke(rect, 14.0, Stroke::new(1.0, glass((14.0 + 26.0 * hot) as u8)), StrokeKind::Inside);
     let tile = Rect::from_center_size(rect.left_center() + vec2(44.0, 0.0), egui::Vec2::splat(44.0));
     p.rect_filled(tile, 12.0, color);
     icon(p, tile.center(), symbol, Color32::WHITE);
     let (x, y, room) = (tile.right() + 18.0, rect.center().y, rect.width() - 104.0);
-    line(p, pos2(x, y - 11.0), name, semibold(15.0), INK, room);
-    line(p, pos2(x, y + 11.0), about, regular(12.5), INK2, room);
+    line(p, pos2(x, y - 11.0), name, semibold(15.0), ink(), room);
+    line(p, pos2(x, y + 11.0), about, regular(12.5), ink2(), room);
     r.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
@@ -1024,7 +1035,7 @@ fn disk_label(path: &Path) -> String {
 
 fn section(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui)) {
     ui.label(RichText::new(name).font(semibold(15.0)));
-    Frame::new().fill(glass(11)).corner_radius(14).inner_margin(egui::Margin::symmetric(18, 8)).show(ui, |ui| {
+    Frame::new().fill(theme::card(0.0)).corner_radius(14).inner_margin(egui::Margin::symmetric(18, 8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
         add(ui);
@@ -1044,9 +1055,9 @@ fn setting(ui: &mut Ui, name: &str, about: &str, control: impl FnOnce(&mut Ui)) 
         .inner;
     let room = rect.width() - used - 20.0;
     let y = if about.is_empty() { 0.0 } else { -10.0 };
-    line(ui.painter(), rect.left_center() + vec2(0.0, y), name, regular(14.0), INK, room);
+    line(ui.painter(), rect.left_center() + vec2(0.0, y), name, regular(14.0), ink(), room);
     if !about.is_empty() {
-        line(ui.painter(), rect.left_center() + vec2(0.0, 11.0), about, regular(12.0), INK2, room);
+        line(ui.painter(), rect.left_center() + vec2(0.0, 11.0), about, regular(12.0), ink2(), room);
     }
 }
 
@@ -1110,7 +1121,7 @@ fn slice(p: &egui::Painter, center: Pos2, core: f32, ring: f32, node: &Node, lev
     if to - from < gap * 2.0 {
         return;
     }
-    let shade = mix(color, BASE, level as f32 * 0.17);
+    let shade = mix(color, base(), level as f32 * 0.17);
     let shade = match lit {
         Some(path) if path == node.path => mix(shade, Color32::WHITE, 0.28),
         Some(path) if !path.starts_with(&node.path) && !node.path.starts_with(path) => shade.gamma_multiply(0.45),

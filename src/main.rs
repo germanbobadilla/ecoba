@@ -6,6 +6,7 @@ use ecoba::{
     clean::{self, Mode, effective_mode},
     scan::{self, Group, Item, Safety},
     settings::{ScanOptions, Settings},
+    tidy::{self, By},
     size::{Node, disk_space, human, measure, tree},
 };
 use std::{
@@ -35,12 +36,56 @@ enum Event {
     Cleaned(PathBuf, Mode, Result<(), String>, Option<u64>),
     CleanDone,
     Mapped(Node),
+    /// What a sweep would do. Numbered, so an outdated answer is ignored.
+    Planned(u64, Result<SweepWork, String>),
+    Swept { root: PathBuf, undone: bool, result: Result<tidy::Outcome, String> },
+}
+
+/// What the Sweep page is showing.
+enum SweepWork {
+    Plan(tidy::Plan),
+    Clutter(Vec<tidy::Clutter>),
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum SweepTab {
+    #[default]
+    Kind,
+    Extension,
+    Date,
+    Age,
+    Clutter,
+}
+
+struct SweepReport {
+    root: PathBuf,
+    undone: bool,
+    outcome: tidy::Outcome,
+}
+
+#[derive(Default)]
+struct SweepState {
+    /// The folder the user chose. Nothing is read before that.
+    root: Option<PathBuf>,
+    tab: SweepTab,
+    editing: bool,
+    /// None while working it out.
+    work: Option<Result<SweepWork, String>>,
+    request: u64,
+    /// Folders left out of the sweep, and ones showing their files.
+    off: HashSet<String>,
+    open: HashSet<String>,
+    show_staying: bool,
+    sweeping: bool,
+    last: Option<tidy::Sweep>,
+    report: Option<SweepReport>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Overview,
     Group(Group),
+    Sweep,
     Map,
     Settings,
 }
@@ -50,6 +95,7 @@ enum Dialog {
     Results,
     Confirm(Mode),
     Done,
+    Swept,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -80,6 +126,15 @@ enum Action {
     MapRoot(Option<PathBuf>),
     PickMapRoot,
     RefreshMap,
+    /// Previews a sweep of a folder, or goes back to choosing one.
+    SweepRoot(Option<PathBuf>),
+    PickSweepRoot,
+    Replan,
+    ToggleBin(String),
+    OpenBin(String),
+    ShowStaying,
+    Sweep,
+    UndoSweep,
 }
 
 #[derive(Default)]
@@ -121,6 +176,7 @@ struct Ecoba {
     maps: HashMap<PathBuf, Node>,
     mapping: HashSet<PathBuf>,
     map_hover: Option<PathBuf>,
+    sweep: SweepState,
     tx: Sender<Event>,
     rx: Receiver<Event>,
 }
@@ -154,12 +210,14 @@ impl Ecoba {
             maps: HashMap::new(),
             mapping: HashSet::new(),
             map_hover: None,
+            sweep: SweepState { last: tidy::last_sweep(&home), ..SweepState::default() },
             settings,
             home,
             tx,
             rx,
         };
         app.apply_motion(ctx);
+        theme::set_look(ctx, app.settings.look);
         if let Some(items) = found {
             app.scanned_with = Some(app.settings.scan.clone());
             items.into_iter().for_each(|i| app.add(i));
@@ -173,7 +231,7 @@ impl Ecoba {
     }
 
     fn busy(&self) -> bool {
-        self.scanning || self.cleaning
+        self.scanning || self.cleaning || self.sweep.sweeping
     }
 
     fn apply_motion(&self, ctx: &egui::Context) {
@@ -203,6 +261,7 @@ impl Ecoba {
         }
         if self.settings != *before {
             self.apply_motion(ctx);
+            theme::set_look(ctx, self.settings.look);
             self.save_settings();
         }
     }
@@ -249,6 +308,8 @@ impl Ecoba {
     }
 
     fn start_clean(&mut self, mode: Mode, ctx: &egui::Context) {
+        let twins: HashMap<PathBuf, PathBuf> =
+            self.clutter().iter().filter_map(|c| Some((c.item.path.clone(), c.twin.clone()?))).collect();
         let items: Vec<Item> = self.chosen().cloned().collect();
         if self.busy() || items.is_empty() {
             return;
@@ -262,7 +323,9 @@ impl Ecoba {
             for item in items {
                 let keep = keep.lock().unwrap().clone();
                 // Checked per item, since an app may be opened meanwhile.
-                let result = clean::running_processes()
+                let copy_left = twins.get(&item.path).is_none_or(|t| tidy::same_contents(t, &item.path).unwrap_or(false));
+                let result = if copy_left { Ok(()) } else { Err("Kept, because its other copy changed or is gone".into()) }
+                    .and_then(|()| clean::running_processes())
                     .and_then(|ps| clean::clean(&item, &home, mode, &ps, &keep));
                 let unfinished = result.as_ref().is_err_and(|e| e.starts_with(clean::UNFINISHED));
                 let left = unfinished.then(|| measure(&item.path).bytes);
@@ -304,6 +367,11 @@ impl Ecoba {
                 }
                 Event::Cleaned(path, mode, result, left) => {
                     self.report.done += 1;
+                    // Clutter from the Sweep page may not be on the scan's list.
+                    let listed = self.clutter().iter().find(|c| c.item.path == path).map(|c| c.item.clone());
+                    let unlisted = listed.filter(|_| !self.items.iter().any(|i| i.path == path));
+                    let borrowed = unlisted.is_some();
+                    self.items.extend(unlisted);
                     let Some(at) = self.items.iter().position(|i| i.path == path) else { continue };
                     match result {
                         Ok(()) => {
@@ -324,24 +392,89 @@ impl Ecoba {
                             }
                         }
                     }
+                    if borrowed {
+                        self.items.retain(|i| i.path != path);
+                    }
                     self.space = disk_space(&self.home);
                 }
                 Event::CleanDone => {
                     self.cleaning = false;
                     self.space = disk_space(&self.home);
                     self.maps.clear();
+                    self.start_plan(ctx);
                     self.open_dialog(Dialog::Done, ctx);
                 }
                 Event::Mapped(node) => {
                     self.mapping.remove(&node.path);
                     self.maps.insert(node.path.clone(), node);
                 }
+                Event::Planned(request, work) if request == self.sweep.request => self.sweep.work = Some(work),
+                Event::Planned(..) => {}
+                Event::Swept { root, undone, result } => {
+                    self.sweep.sweeping = false;
+                    self.sweep.last = tidy::last_sweep(&self.home);
+                    // Files that moved are no longer where the scan saw them.
+                    self.items.retain(|i| i.path.parent() != Some(&root) || i.path.exists());
+                    self.maps.clear();
+                    self.start_plan(ctx);
+                    match result {
+                        Ok(outcome) => {
+                            self.sweep.report = Some(SweepReport { root, undone, outcome });
+                            self.open_dialog(Dialog::Swept, ctx);
+                        }
+                        Err(e) => self.warning = Some(e),
+                    }
+                }
             }
         }
     }
 
     fn chosen(&self) -> impl Iterator<Item = &Item> {
-        self.items.iter().filter(|i| self.selected.contains(&i.path))
+        let clutter = self.clutter().iter().map(|c| &c.item).filter(|_| self.page == Page::Sweep);
+        let items = self.items.iter().filter(|_| self.page != Page::Sweep);
+        items.chain(clutter).filter(|i| self.selected.contains(&i.path))
+    }
+
+    fn clutter(&self) -> &[tidy::Clutter] {
+        match &self.sweep.work {
+            Some(Ok(SweepWork::Clutter(found))) => found,
+            _ => &[],
+        }
+    }
+
+    /// Works out what the Sweep page shows. Changes nothing.
+    fn start_plan(&mut self, ctx: &egui::Context) {
+        self.sweep.request += 1;
+        self.sweep.work = None;
+        let Some(root) = self.sweep.root.clone() else { return };
+        let by = match self.sweep.tab {
+            SweepTab::Kind => Some(By::Kind),
+            SweepTab::Extension => Some(By::Extension),
+            SweepTab::Date => Some(By::Date),
+            SweepTab::Age => Some(By::Age),
+            SweepTab::Clutter => None,
+        };
+        let (home, settings, request) = (self.home.clone(), self.settings.clone(), self.sweep.request);
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        thread::spawn(move || {
+            let now = std::time::SystemTime::now();
+            let work = match by {
+                Some(by) => tidy::plan(&root, &home, by, &settings.tidy, &settings.scan, now).map(SweepWork::Plan),
+                None => tidy::clutter(&root, &home, &settings.scan, now).map(SweepWork::Clutter),
+            };
+            let _ = tx.send(Event::Planned(request, work));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Runs `work`, which moves files in or out of `root`, off the main thread.
+    fn start_sweep(&mut self, root: PathBuf, undone: bool, ctx: &egui::Context, work: impl FnOnce() -> Result<tidy::Outcome, String> + Send + 'static) {
+        self.sweep.sweeping = true;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        thread::spawn(move || {
+            let _ = tx.send(Event::Swept { root, undone, result: work() });
+            ctx.request_repaint();
+        });
     }
 
     fn total(&self, keep: impl Fn(&Item) -> bool) -> (usize, u64) {
@@ -411,6 +544,50 @@ impl Ecoba {
                     self.apply(Action::MapRoot(Some(dir)), ctx);
                 }
             }
+            Action::SweepRoot(root) if !self.busy() => {
+                self.sweep.root = root.map(|r| r.canonicalize().unwrap_or(r));
+                self.sweep.editing = false;
+                self.sweep.off.clear();
+                self.sweep.open.clear();
+                self.start_plan(ctx);
+            }
+            Action::PickSweepRoot => {
+                if let Some(dir) = rfd::FileDialog::new().set_directory(&self.home).pick_folder() {
+                    self.apply(Action::SweepRoot(Some(dir)), ctx);
+                }
+            }
+            Action::Replan => {
+                self.sweep.off.clear();
+                self.sweep.open.clear();
+                self.start_plan(ctx);
+            }
+            Action::ToggleBin(name) => {
+                if !self.sweep.off.remove(&name) {
+                    self.sweep.off.insert(name);
+                }
+            }
+            Action::OpenBin(name) => {
+                if !self.sweep.open.remove(&name) {
+                    self.sweep.open.insert(name);
+                }
+            }
+            Action::ShowStaying => self.sweep.show_staying = !self.sweep.show_staying,
+            Action::Sweep if !self.busy() => {
+                let Some(Ok(SweepWork::Plan(plan))) = &self.sweep.work else { return };
+                let mut plan = plan.clone();
+                plan.moves.retain(|m| !self.sweep.off.contains(&m.folder()));
+                if !plan.moves.is_empty() {
+                    let (home, keep) = (self.home.clone(), self.settings.scan.clone());
+                    self.start_sweep(plan.root.clone(), false, ctx, move || tidy::sweep(&plan, &home, &keep));
+                }
+            }
+            Action::UndoSweep if !self.busy() => {
+                if let Some(last) = &self.sweep.last {
+                    let home = self.home.clone();
+                    self.start_sweep(last.root.clone(), true, ctx, move || tidy::undo(&home));
+                }
+            }
+            Action::SweepRoot(_) | Action::Sweep | Action::UndoSweep => {}
             Action::RefreshMap => {
                 self.maps.clear();
                 self.start_map(self.map_path.clone(), ctx);
@@ -429,6 +606,7 @@ fn open(args: &[&std::ffi::OsStr]) {
 impl eframe::App for Ecoba {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        theme::set_light(ctx.theme() == egui::Theme::Light);
         self.receive(&ctx);
         let mut actions = vec![];
         if self.dialog.is_none() && !self.welcome {

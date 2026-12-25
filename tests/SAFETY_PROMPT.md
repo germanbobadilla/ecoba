@@ -10,8 +10,8 @@ removing something the user wanted to keep. Your job is to find ways that could
 happen, and to write tests that fail if it ever does.
 
 **Read first:** all of `src/clean.rs`, `src/scan.rs`, `src/settings.rs`, and the
-scan, select, exclude and clean paths in `src/main.rs`. Then read
-`tests/safety.rs` and `src/tests.rs`, so you extend them and do not repeat them.
+scan, select, exclude, clean and sweep paths in `src/main.rs`, and `src/tidy.rs`. Then read
+`tests/safety.rs`, `tests/tidy.rs` and `src/tests.rs`, so you extend them and do not repeat them.
 
 **Promises that must always hold**
 
@@ -35,7 +35,10 @@ scan, select, exclude and clean paths in `src/main.rs`. Then read
 10. When a check cannot be completed, or settings are damaged, ecoba does the
     cautious thing: refuse, or use the Trash.
 11. Only `src/clean.rs` removes files. The rest of the app may write only its
-    own settings and schedule.
+    own settings, schedule and undo list.
+12. Sweeping a folder only moves files. It never overwrites, deletes, renames
+    without saying so, or follows a link. It refuses projects, apps, libraries and
+    hidden folders. If it could not be undone, it does not start.
 
 **How to test**
 
