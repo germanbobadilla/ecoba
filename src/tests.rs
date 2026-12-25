@@ -123,6 +123,26 @@ fn first_run_asks_before_scanning() {
 }
 
 #[test]
+fn logo_opens_the_welcome_screen() {
+    let (_tmp, home) = fake_home();
+    let mut h = start(home);
+    step_until(&mut h, 500, |a| !a.scanning);
+    click(&mut h, "Look around first");
+    click(&mut h, "Settings");
+    click(&mut h, "Welcome screen");
+    assert!(h.state().welcome);
+    shot(&mut h, "welcome-again.png");
+    click(&mut h, "Close");
+    assert!(!h.state().welcome && h.state().page == Page::Settings, "back where it was");
+    assert_eq!(h.state().items.len(), 3, "results are kept");
+
+    click(&mut h, "Welcome screen");
+    click(&mut h, "Scan now");
+    step_until(&mut h, 500, |a| a.dialog == Some(Dialog::Results));
+    assert!(h.state().page == Page::Overview);
+}
+
+#[test]
 fn disk_map_waits_for_a_choice() {
     let (_tmp, home) = fake_home();
     let mut h = start(home.clone());

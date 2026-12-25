@@ -126,9 +126,15 @@ impl Ecoba {
 
     fn sidebar(&self, ui: &mut Ui, act: &mut Actions) {
         ui.add_space(48.0);
-        let (mark, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+        let (mark, r) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+        r.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Welcome screen"));
+        let h = ui.ctx().animate_bool_responsive(r.id.with("hover"), r.hovered() || r.has_focus());
+        ui.painter().rect_filled(mark, 9.0, glass((12.0 * h) as u8));
         logo(ui.painter(), mark.left_center() + vec2(24.0, 0.0), 14.0);
         text(ui.painter(), mark.left_center() + vec2(48.0, 0.0), Align2::LEFT_CENTER, "ecoba", display(21.0), INK);
+        if r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Welcome screen").clicked() {
+            act.push(Action::ShowWelcome);
+        }
         ui.add_space(14.0);
         ui.spacing_mut().item_spacing.y = 3.0;
         self.nav(ui, Page::Overview, "Overview", None, act);
@@ -700,7 +706,8 @@ impl Ecoba {
         self.commit(&before, ui.ctx());
     }
 
-    /// First run: says what ecoba does and lets people choose before any scan.
+    /// Says what ecoba does and lets people choose before the first scan.
+    /// Shown on first run, and again from the logo or Settings.
     fn welcome_page(&mut self, ui: &mut Ui, full: Rect, act: &mut Actions) {
         let before = self.settings.clone();
         let mut warning = None;
@@ -762,11 +769,12 @@ impl Ecoba {
             if let Some(w) = &self.warning {
                 line(ui.painter(), row.left_center(), &format!("⚠ {w}"), regular(12.5), WARN, row.width() - 300.0);
             }
+            let (scan, close) = if before.welcomed { ("Scan now", "Close") } else { ("Start first scan", "Not now") };
             buttons(ui, |ui| {
-                if button(ui, "Start first scan", Kind::Primary).clicked() {
+                if !self.busy() && button(ui, scan, Kind::Primary).clicked() {
                     act.push(Action::FinishWelcome(true));
                 }
-                if button(ui, "Not now", Kind::Quiet).clicked() {
+                if button(ui, close, Kind::Quiet).clicked() {
                     act.push(Action::FinishWelcome(false));
                 }
             });

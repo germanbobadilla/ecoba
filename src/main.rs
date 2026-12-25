@@ -352,10 +352,10 @@ impl Ecoba {
             Action::ShowWelcome => self.welcome = true,
             Action::FinishWelcome(scan) => {
                 self.welcome = false;
-                self.page = Page::Overview;
                 self.settings.welcomed = true;
                 self.save_settings();
                 if scan {
+                    self.page = Page::Overview;
                     self.start_scan(ctx);
                 }
             }
