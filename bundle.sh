@@ -4,6 +4,8 @@ set -eu
 cd "$(dirname "$0")"
 # One app for both Apple silicon and Intel Macs, macOS 11 or later.
 export MACOSX_DEPLOYMENT_TARGET=11.0
+# Keeps the builder's home folder out of the finished app.
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/build"
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 cargo build --release --target aarch64-apple-darwin --target x86_64-apple-darwin
 mkdir -p ecoba.app/Contents/MacOS ecoba.app/Contents/Resources
