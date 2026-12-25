@@ -7,7 +7,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
-    sync::Mutex,
+    sync::atomic::{AtomicUsize, Ordering},
     time::SystemTime,
 };
 
@@ -143,28 +143,80 @@ const RULES: &[Rule] = {
 
 const APP_CACHE_DIRS: &[&str] = &["Cache", "Code Cache", "GPUCache", "CachedData", "CachedExtensionVSIXs"];
 
-/// Scans `home` plus the project folders, reporting items as they are measured.
-pub fn scan(home: &Path, options: &ScanOptions, found: &(dyn Fn(Item) + Sync)) {
+/// Whether `path` is one of the caches or logs that `known_folders` offers for
+/// cleanup. Checked again before anything is removed.
+pub fn is_cleanup_folder(path: &Path, home: &Path) -> bool {
+    let Some(rel) = path.strip_prefix(home).ok().and_then(Path::to_str) else { return false };
+    if let Some(rule) = RULES.iter().find(|r| r.0 == rel) {
+        return rule.3 != Safety::Advice;
+    }
+    match rel.split('/').collect::<Vec<_>>()[..] {
+        ["Library", "Caches", name] => offers_cache(name),
+        ["Library", "Logs", _] => true,
+        ["Library", "Application Support", _, sub] => APP_CACHE_DIRS.contains(&sub),
+        _ => false,
+    }
+}
+
+/// Apple's own caches are left to macOS. Google is covered by RULES.
+fn offers_cache(name: &str) -> bool {
+    !name.to_lowercase().starts_with("com.apple.") && name != "Google"
+}
+
+/// Share of a scan spent finding things, before measuring them.
+const FINDING: f32 = 0.40;
+
+/// Reports `from..to` as `total` steps finish, from any thread.
+struct Steps<'a> {
+    done: AtomicUsize,
+    total: usize,
+    from: f32,
+    to: f32,
+    report: &'a (dyn Fn(f32) + Sync),
+}
+
+impl<'a> Steps<'a> {
+    fn new(total: usize, from: f32, to: f32, report: &'a (dyn Fn(f32) + Sync)) -> Self {
+        Self { done: AtomicUsize::new(0), total, from, to, report }
+    }
+
+    fn step(&self) {
+        let done = self.done.fetch_add(1, Ordering::Relaxed) + 1;
+        // Cubed because the many small items finish first and the few big ones last.
+        let share = (done as f32 / self.total.max(1) as f32).powi(3);
+        (self.report)(self.from + (self.to - self.from) * share);
+    }
+}
+
+/// Scans `home` plus the project folders, reporting items as they are measured
+/// and progress from 0 to 1. Progress may arrive slightly out of order.
+pub fn scan(home: &Path, options: &ScanOptions, found: &(dyn Fn(Item) + Sync), progress: &(dyn Fn(f32) + Sync)) {
     let shown = |g: Group| !options.hidden.contains(&g);
     let mut all = known_folders(home);
     if shown(Group::LargeFiles) {
         all.extend(large_files(home, &options.personal, options.min_large_mb * 1_000_000));
     }
     if shown(Group::Projects) {
-        for root in options.projects.iter().filter(|r| r.is_absolute()) {
-            all.extend(project_artifacts(root));
+        let roots: Vec<_> = options.projects.iter().filter(|r| r.is_absolute()).collect();
+        let share = FINDING / roots.len().max(1) as f32;
+        for (i, root) in roots.into_iter().enumerate() {
+            let from = share * i as f32;
+            all.extend(project_artifacts(root, from, from + share, progress));
         }
     }
     // Project folders may overlap, which would list the same item twice.
-    let seen = Mutex::new(HashSet::new());
-    all.into_par_iter()
-        .filter(|c| shown(c.group) && !options.excludes(&c.path))
-        .filter(|c| seen.lock().unwrap().insert(c.path.clone()))
-        .filter_map(|c| {
-            let min = if c.group == Group::LargeFiles { 0 } else { options.min_item_mb * 1_000_000 };
-            c.measure(min)
-        })
-        .for_each(found);
+    let mut seen = HashSet::new();
+    all.retain(|c| {
+        shown(c.group) && c.path.exists() && !options.excludes(&c.path) && seen.insert(c.path.clone())
+    });
+    let steps = Steps::new(all.len(), FINDING, 1.0, progress);
+    all.into_par_iter().for_each(|c| {
+        let min = if c.group == Group::LargeFiles { 0 } else { options.min_item_mb * 1_000_000 };
+        if let Some(item) = c.measure(min) {
+            found(item);
+        }
+        steps.step();
+    });
 }
 
 fn children(dir: &Path) -> Vec<(PathBuf, String)> {
@@ -189,9 +241,8 @@ fn known_folders(home: &Path) -> Vec<Candidate> {
         })
         .collect();
 
-    // Apple's own caches are left to macOS. Google is covered by RULES.
     for (path, name) in children(&home.join("Library/Caches")) {
-        if name.starts_with("com.apple.") || name == "Google" || !path.is_dir() {
+        if !offers_cache(&name) || !path.is_dir() {
             continue;
         }
         out.push(Candidate {
@@ -282,26 +333,38 @@ pub fn classify_artifact(project: &Path, name: &str) -> Option<Safety> {
     }
 }
 
-fn project_artifacts(root: &Path) -> Vec<Candidate> {
-    fn walk(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, String, Safety)>) {
-        for (path, name) in children(dir) {
+fn project_artifacts(root: &Path, from: f32, to: f32, progress: &(dyn Fn(f32) + Sync)) -> Vec<Candidate> {
+    type Found = Vec<(PathBuf, String, Safety)>;
+    // Each folder splits its share of the progress between the folders in it.
+    fn walk(dir: &Path, depth: usize, from: f32, to: f32, progress: &(dyn Fn(f32) + Sync), out: &mut Found) {
+        let entries = children(dir);
+        let share = (to - from) / entries.len().max(1) as f32;
+        for (i, (path, name)) in entries.into_iter().enumerate() {
+            let at = from + share * i as f32;
+            if share > 0.001 {
+                progress(at);
+            }
             if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
                 continue;
             }
             if let Some(safety) = classify_artifact(dir, &name) {
                 out.push((path, name, safety));
             } else if depth < MAX_PROJECT_DEPTH && !name.starts_with('.') && name != "node_modules" {
-                walk(&path, depth + 1, out);
+                walk(&path, depth + 1, at, at + share, progress, out);
             }
         }
     }
     let mut found = Vec::new();
-    walk(root, 0, &mut found);
+    let checking = from + (to - from) * 0.85;
+    walk(root, 0, from, checking, progress, &mut found);
+    let steps = Steps::new(found.len(), checking, to, progress);
     found
         .into_par_iter()
         .filter_map(|(path, name, safety)| {
             let project = path.parent()?;
-            if tracked_by_git(project, &name) {
+            let tracked = tracked_by_git(project, &name);
+            steps.step();
+            if tracked {
                 return None;
             }
             let label = project.strip_prefix(root).ok()?.display().to_string();
@@ -324,13 +387,17 @@ fn project_artifacts(root: &Path) -> Vec<Candidate> {
 }
 
 /// Committed files are source, not build output, whatever the folder is called.
-fn tracked_by_git(project: &Path, name: &str) -> bool {
+/// Inside a repository, no clear answer from git counts as committed.
+pub(crate) fn tracked_by_git(project: &Path, name: &str) -> bool {
+    if !project.ancestors().any(|d| fs::symlink_metadata(d.join(".git")).is_ok()) {
+        return false;
+    }
     Command::new("git")
         .args(["-c", "core.fsmonitor=false", "-C"])
         .arg(project)
         .args(["ls-files", "--", name])
         .output()
-        .is_ok_and(|o| !o.stdout.is_empty())
+        .map_or(true, |o| !o.status.success() || !o.stdout.is_empty())
 }
 
 fn last_change(project: &Path, skip: &str) -> Option<SystemTime> {

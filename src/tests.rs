@@ -167,6 +167,110 @@ fn welcome_credits_link_to_the_author_and_repo() {
 }
 
 #[test]
+fn only_safe_items_are_ever_selected_for_the_user() {
+    let (_tmp, home) = fake_home();
+    let mut h = start(home.clone());
+    step_until(&mut h, 500, |a| !a.scanning);
+    assert!(h.state().selected.is_empty(), "nothing is selected by default");
+    let ctx = h.ctx.clone();
+    h.state_mut().apply(Action::Clean(Mode::Delete), &ctx);
+    assert!(!h.state().cleaning, "nothing selected, nothing cleaned");
+    for group in Group::ALL.into_iter().map(Some).chain([None]) {
+        h.state_mut().apply(Action::SelectSafe(group), &ctx);
+    }
+    assert_eq!(h.state().selected, HashSet::from([home.join("Library/Caches/demo")]));
+}
+
+#[test]
+fn keys_cannot_skip_the_confirmation() {
+    let (_tmp, home) = fake_home();
+    let mut h = start(home.clone());
+    step_until(&mut h, 500, |a| !a.scanning);
+    for key in [egui::Key::Escape, egui::Key::Enter, egui::Key::Space] {
+        let ctx = h.ctx.clone();
+        h.state_mut().apply(Action::SelectSafe(None), &ctx);
+        h.state_mut().apply(Action::Show(Dialog::Confirm(Mode::Delete)), &ctx);
+        settle(&mut h);
+        h.key_press(key);
+        settle(&mut h);
+        assert!(!h.state().cleaning && h.state().report.total == 0, "{key:?} started a cleanup");
+    }
+    assert!(home.join("Library/Caches/demo/f").exists());
+}
+
+#[test]
+fn an_unfinished_deletion_is_reported_honestly() {
+    let (_tmp, home) = fake_home();
+    let demo = home.join("Library/Caches/demo");
+    for i in 0..20 {
+        fs::write(demo.join(format!("part{i}")), vec![1u8; 1_000_000]).unwrap();
+    }
+    // A locked file cannot be deleted, so the folder is left half empty.
+    let lock = |flag: &str| assert!(Command::new("chflags").arg(flag).arg(demo.join("part10")).status().unwrap().success());
+    lock("uchg");
+    let mut h = start(home.clone());
+    step_until(&mut h, 500, |a| !a.scanning);
+    let ctx = h.ctx.clone();
+    let before = h.state().items.iter().find(|i| i.path == demo).unwrap().bytes;
+    h.state_mut().apply(Action::SelectSafe(None), &ctx);
+    h.state_mut().apply(Action::Clean(Mode::Delete), &ctx);
+    step_until(&mut h, 500, |a| a.dialog == Some(Dialog::Done));
+    h.run_steps(60);
+    shot(&mut h, "unfinished.png");
+    lock("nouchg");
+    let app = h.state();
+    let left = measure(&demo).bytes;
+    assert!(left > 0 && app.report.errors.len() == 1 && app.report.errors[0].contains("Not finished"));
+    assert_eq!(app.report.deleted, before - left, "counts what was really freed");
+    assert_eq!(app.items.iter().find(|i| i.path == demo).unwrap().bytes, left, "still listed, at its new size");
+}
+
+#[test]
+fn always_keep_applies_to_items_already_listed() {
+    let (_tmp, home) = fake_home();
+    let mut h = start(home.clone());
+    step_until(&mut h, 500, |a| !a.scanning);
+    let ctx = h.ctx.clone();
+    h.state_mut().apply(Action::SelectSafe(None), &ctx);
+    // What adding a folder in Settings does.
+    let before = h.state().settings.clone();
+    h.state_mut().settings.scan.excluded.push(home.join("Library/Caches"));
+    h.state_mut().commit(&before, &ctx);
+    assert!(h.state().selected.is_empty() && h.state().items.len() == 2);
+    // A cleanup already running checks this list before each item.
+    assert!(h.state().keep.lock().unwrap().excludes(&home.join("Library/Caches/demo")));
+}
+
+#[test]
+fn a_scheduled_scan_never_cleans() {
+    let (_tmp, home) = fake_home();
+    let found = collect(&home, &Settings::load(&home).0.scan);
+    let at = home.clone();
+    let mut h: H = Harness::builder().build_eframe(move |cc| Ecoba::new(at, Some(found), &cc.egui_ctx));
+    settle(&mut h);
+    let app = h.state();
+    assert!(app.dialog == Some(Dialog::Results) && app.selected.is_empty() && !app.cleaning);
+    for f in ["Library/Caches/demo/f", ".m2/repository/f", "Downloads/keep.zip"] {
+        assert!(home.join(f).exists());
+    }
+}
+
+#[test]
+fn colour_closes_in_as_the_scan_progresses() {
+    let (_tmp, home) = fake_home();
+    let mut h = start(home);
+    step_until(&mut h, 500, |a| !a.scanning);
+    assert_eq!(h.state().progress, 1.0, "a finished scan reports all of it");
+    click(&mut h, "Look around first");
+    for (scan, progress) in [0.0, 0.5, 0.9].into_iter().enumerate() {
+        let app = h.state_mut();
+        (app.scanning, app.progress, app.scans) = (true, progress, 10 + scan as u32);
+        h.run_steps(20);
+        shot(&mut h, &format!("sweep-{}.png", (progress * 100.0) as u32));
+    }
+}
+
+#[test]
 fn disk_map_waits_for_a_choice() {
     let (_tmp, home) = fake_home();
     let mut h = start(home.clone());

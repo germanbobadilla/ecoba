@@ -6,14 +6,14 @@ use ecoba::{
     clean::{self, Mode, effective_mode},
     scan::{self, Group, Item, Safety},
     settings::{ScanOptions, Settings},
-    size::{Node, disk_space, human, tree},
+    size::{Node, disk_space, human, measure, tree},
 };
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Mutex,
+        Arc, Mutex,
         mpsc::{Receiver, Sender, channel},
     },
     thread,
@@ -28,8 +28,11 @@ const MAP_DEPTH: usize = 4;
 
 enum Event {
     Found(Item),
+    /// How far the scan is, from 0 to 1.
+    Progress(f32),
     ScanDone,
-    Cleaned(PathBuf, Mode, Result<(), String>),
+    /// With the bytes left behind if deleting did not finish.
+    Cleaned(PathBuf, Mode, Result<(), String>, Option<u64>),
     CleanDone,
     Mapped(Node),
 }
@@ -99,7 +102,12 @@ struct Ecoba {
     items: Vec<Item>,
     selected: HashSet<PathBuf>,
     scanning: bool,
+    progress: f32,
+    /// Counts scans, so each one animates from the start.
+    scans: u32,
     cleaning: bool,
+    /// The current "Always keep" list, shared with a cleanup in progress.
+    keep: Arc<Mutex<ScanOptions>>,
     /// Options used by the last scan, to notice when settings have changed.
     scanned_with: Option<ScanOptions>,
     report: Report,
@@ -131,7 +139,10 @@ impl Ecoba {
             items: vec![],
             selected: HashSet::new(),
             scanning: false,
+            progress: 0.0,
+            scans: 0,
             cleaning: false,
+            keep: Arc::new(Mutex::new(settings.scan.clone())),
             scanned_with: None,
             report: Report::default(),
             space: disk_space(&home),
@@ -187,13 +198,28 @@ impl Ecoba {
                 self.warning = Some(e);
             }
         }
+        if self.settings.scan.excluded != before.scan.excluded {
+            self.drop_excluded();
+        }
         if self.settings != *before {
             self.apply_motion(ctx);
             self.save_settings();
         }
     }
 
+    /// Applies the "Always keep" list to what is already listed.
+    fn drop_excluded(&mut self) {
+        let options = self.settings.scan.clone();
+        self.items.retain(|i| !options.excludes(&i.path));
+        self.selected.retain(|p| !options.excludes(p));
+        *self.keep.lock().unwrap() = options;
+    }
+
     fn add(&mut self, item: Item) {
+        // May have been excluded after this scan started.
+        if self.settings.scan.excludes(&item.path) {
+            return;
+        }
         let at = self.items.partition_point(|i| i.bytes >= item.bytes);
         self.items.insert(at, item);
     }
@@ -206,14 +232,17 @@ impl Ecoba {
         self.selected.clear();
         self.dialog = None;
         self.scanning = true;
+        self.progress = 0.0;
+        self.scans += 1;
         self.scanned_with = Some(self.settings.scan.clone());
         let (home, options) = (self.home.clone(), self.settings.scan.clone());
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         thread::spawn(move || {
-            scan::scan(&home, &options, &|item| {
-                let _ = tx.send(Event::Found(item));
+            let send = |event| {
+                let _ = tx.send(event);
                 ctx.request_repaint();
-            });
+            };
+            scan::scan(&home, &options, &|item| send(Event::Found(item)), &|p| send(Event::Progress(p)));
             let _ = tx.send(Event::ScanDone);
             ctx.request_repaint();
         });
@@ -228,12 +257,16 @@ impl Ecoba {
         self.cleaning = true;
         self.report = Report { total: items.len(), ..Report::default() };
         let (home, tx, ctx) = (self.home.clone(), self.tx.clone(), ctx.clone());
+        let keep = self.keep.clone();
         thread::spawn(move || {
             for item in items {
+                let keep = keep.lock().unwrap().clone();
                 // Checked per item, since an app may be opened meanwhile.
                 let result = clean::running_processes()
-                    .and_then(|ps| clean::clean(&item, &home, mode, &ps));
-                let _ = tx.send(Event::Cleaned(item.path.clone(), effective_mode(&item, mode), result));
+                    .and_then(|ps| clean::clean(&item, &home, mode, &ps, &keep));
+                let unfinished = result.as_ref().is_err_and(|e| e.starts_with(clean::UNFINISHED));
+                let left = unfinished.then(|| measure(&item.path).bytes);
+                let _ = tx.send(Event::Cleaned(item.path.clone(), effective_mode(&item, mode), result, left));
                 ctx.request_repaint();
             }
             let _ = tx.send(Event::CleanDone);
@@ -263,12 +296,13 @@ impl Ecoba {
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 Event::Found(item) => self.add(item),
+                Event::Progress(p) => self.progress = self.progress.max(p),
                 Event::ScanDone => {
                     self.scanning = false;
                     self.space = disk_space(&self.home);
                     self.open_dialog(Dialog::Results, ctx);
                 }
-                Event::Cleaned(path, mode, result) => {
+                Event::Cleaned(path, mode, result, left) => {
                     self.report.done += 1;
                     let Some(at) = self.items.iter().position(|i| i.path == path) else { continue };
                     match result {
@@ -280,7 +314,15 @@ impl Ecoba {
                                 Mode::Trash => self.report.trashed += item.bytes,
                             }
                         }
-                        Err(e) => self.report.errors.push(format!("{}: {e}", self.items[at].name)),
+                        Err(e) => {
+                            self.report.errors.push(format!("{}: {e}", self.items[at].name));
+                            if let Some(left) = left {
+                                let mut item = self.items.remove(at);
+                                self.report.deleted += item.bytes.saturating_sub(left);
+                                item.bytes = left;
+                                self.add(item);
+                            }
+                        }
                     }
                     self.space = disk_space(&self.home);
                 }
@@ -333,11 +375,9 @@ impl Ecoba {
             Action::ClearSelection if !self.busy() => self.selected.clear(),
             Action::Exclude(path) if !self.busy() => {
                 self.settings.scan.excluded.push(path);
-                let options = self.settings.scan.clone();
-                self.items.retain(|i| !options.excludes(&i.path));
-                self.selected.retain(|p| !options.excludes(p));
+                self.drop_excluded();
                 if let Some(last) = &mut self.scanned_with {
-                    last.excluded = options.excluded;
+                    last.excluded = self.settings.scan.excluded.clone();
                 }
                 self.save_settings();
             }
@@ -411,7 +451,7 @@ impl eframe::App for Ecoba {
 
 fn collect(home: &Path, options: &ScanOptions) -> Vec<Item> {
     let found = Mutex::new(vec![]);
-    scan::scan(home, options, &|i| found.lock().unwrap().push(i));
+    scan::scan(home, options, &|i| found.lock().unwrap().push(i), &|_| {});
     found.into_inner().unwrap()
 }
 

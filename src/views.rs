@@ -85,7 +85,7 @@ impl Ecoba {
         let hue = page_hue(self.page);
         let channel = |name: &str, v: u8| ctx.animate_value_with_time(Id::unique(("hue", name)), v as f32, glide) as u8;
         let hue = Color32::from_rgb(channel("r", hue.r()), channel("g", hue.g()), channel("b", hue.b()));
-        backdrop(ui.painter(), full, hue, self.settings.color);
+        backdrop(ui.painter(), full, hue, self.settings.color, self.sweep(&ctx));
 
         // Stands in for the hidden title bar.
         let top = Rect::from_min_size(full.min, vec2(full.width(), 36.0));
@@ -126,6 +126,23 @@ impl Ecoba {
             Page::Settings => self.settings_page(ui, act),
         });
         self.dialogs(&ctx, act);
+    }
+
+    /// Shows how far the scan is: colour closes in from the corners, then fades.
+    fn sweep(&self, ctx: &egui::Context) -> Option<Sweep> {
+        let moving = self.settings.animations;
+        let time = |t: f32| if moving { t } else { 0.0 };
+        let amount = ctx.animate_bool_with_time(Id::unique("sweep"), self.scanning, time(1.2));
+        if amount <= 0.0 {
+            return None;
+        }
+        let progress = if self.scanning { self.progress } else { 1.0 };
+        let progress = ctx.animate_value_with_time(Id::unique(("progress", self.scans)), progress, time(0.8));
+        let drift = if moving { (ctx.input(|i| i.time) * 0.5 % 1000.0) as f32 } else { 0.0 };
+        if moving {
+            ctx.request_repaint();
+        }
+        Some(Sweep { progress, drift, amount })
     }
 
     fn sidebar(&self, ui: &mut Ui, act: &mut Actions) {
@@ -953,7 +970,7 @@ impl Ecoba {
         });
         if !report.errors.is_empty() {
             ui.add_space(8.0);
-            ui.label(RichText::new(format!("⚠ {} not cleaned", plural(report.errors.len()))).font(semibold(14.0)).color(WARN));
+            ui.label(RichText::new(format!("⚠ {} not fully cleaned", plural(report.errors.len()))).font(semibold(14.0)).color(WARN));
             ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
                 for e in &report.errors {
                     ui.label(RichText::new(e).color(INK2));

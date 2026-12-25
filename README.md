@@ -33,6 +33,8 @@ schedule adds `~/Library/LaunchAgents/local.ecoba.scan.plist`; choosing Off remo
 
 Nothing is selected by default, and every cleanup asks first. What is offered is
 decided in `src/scan.rs`; the deletion checks are in `src/clean.rs`.
+`tests/safety.rs` tries to make it remove things it should not. After changing what
+ecoba finds or removes, extend it with the prompt in `tests/SAFETY_PROMPT.md`.
 
 ## Credits
 

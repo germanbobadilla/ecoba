@@ -43,7 +43,7 @@ fn scan_all(home: &Path) -> Vec<Item> {
 
 fn scan_with(home: &Path, options: &ScanOptions) -> Vec<Item> {
     let found = Mutex::new(vec![]);
-    scan(home, options, &|i| found.lock().unwrap().push(i));
+    scan(home, options, &|i| found.lock().unwrap().push(i), &|_| {});
     found.into_inner().unwrap()
 }
 
@@ -108,7 +108,7 @@ fn delete_removes_only_the_item_and_does_not_follow_links() {
     symlink(h.join("keep"), cache.join("m/link")).unwrap();
     // Read-only like the real Go module cache.
     fs::set_permissions(cache.join("m"), fs::Permissions::from_mode(0o555)).unwrap();
-    clean(&item(&cache, Group::DevCaches, Safety::Safe), &h, Mode::Delete, "").unwrap();
+    clean(&item(&cache, Group::DevCaches, Safety::Safe), &h, Mode::Delete, "", &ScanOptions::default()).unwrap();
     assert!(!cache.exists());
     assert!(h.join("go/pkg").exists() && h.join("keep/file").exists());
 }
@@ -122,20 +122,20 @@ fn clean_refuses_when_things_changed_or_app_is_open() {
 
     i.app = Some("Discord".into());
     let ps = "/Applications/Discord.app/Contents/MacOS/Discord\n";
-    assert!(clean(&i, &h, Mode::Delete, ps).unwrap_err().contains("running"));
+    assert!(clean(&i, &h, Mode::Delete, ps, &ScanOptions::default()).unwrap_err().contains("running"));
     i.app = None;
 
     i.safety = Safety::Advice;
-    assert!(clean(&i, &h, Mode::Delete, "").is_err());
+    assert!(clean(&i, &h, Mode::Delete, "", &ScanOptions::default()).is_err());
     i.safety = Safety::Safe;
 
     i.group = Group::Projects;
-    assert!(clean(&i, &h, Mode::Delete, "").is_err());
+    assert!(clean(&i, &h, Mode::Delete, "", &ScanOptions::default()).is_err());
     i.group = Group::AppCaches;
 
     fs::rename(&p, h.join("Library/Caches/moved")).unwrap();
     write(&p.join("new"), 1);
-    assert!(clean(&i, &h, Mode::Delete, "").unwrap_err().contains("Changed"));
+    assert!(clean(&i, &h, Mode::Delete, "", &ScanOptions::default()).unwrap_err().contains("Changed"));
     assert!(p.join("new").exists());
 }
 
@@ -170,7 +170,7 @@ fn trash_moves_the_file() {
     let home = std::env::home_dir().unwrap().canonicalize().unwrap();
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/ecoba-trash-test.txt");
     write(&p, 1);
-    clean(&item(&p, Group::LargeFiles, Safety::Personal), &home, Mode::Delete, "").unwrap();
+    clean(&item(&p, Group::LargeFiles, Safety::Personal), &home, Mode::Delete, "", &ScanOptions::default()).unwrap();
     assert!(!p.exists());
 }
 

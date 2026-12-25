@@ -60,7 +60,9 @@ impl ScanOptions {
 
     /// True if removing `path` would touch anything the user excluded.
     pub fn excludes(&self, path: &Path) -> bool {
-        self.excluded.iter().any(|e| path.starts_with(e) || e.starts_with(path))
+        let hit = |e: &Path| path.starts_with(e) || e.starts_with(path);
+        // Also resolved, in case it was saved through a link or in another case.
+        self.excluded.iter().any(|e| hit(e) || e.canonicalize().is_ok_and(|e| hit(&e)))
     }
 }
 

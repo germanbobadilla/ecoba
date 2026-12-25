@@ -100,26 +100,60 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     a.lerp_to_gamma(b, t.clamp(0.0, 1.0))
 }
 
+/// Colour that closes in from the four corners, meeting at the centre.
+pub struct Sweep {
+    /// How far in it has come, from 0 (corners) to 1 (centre).
+    pub progress: f32,
+    /// Moves the colours inward as it grows.
+    pub drift: f32,
+    /// Fades the whole effect, from 0 to 1.
+    pub amount: f32,
+}
+
+impl Sweep {
+    /// The colour at (u, v) and how strongly it covers the backdrop.
+    fn at(&self, u: f32, v: f32) -> (Color32, f32) {
+        // 0 in the nearest corner, 1 in the centre.
+        let depth = u.min(1.0 - u).hypot(v.min(1.0 - v)) / 0.5f32.hypot(0.5);
+        const EDGE: f32 = 0.22;
+        let front = 0.1 + self.progress * (0.9 + EDGE);
+        let t = ((front - depth) / EDGE).clamp(0.0, 1.0);
+        let filled = t * t * (3.0 - 2.0 * t);
+        let crest = (-((depth - front + EDGE * 0.6) / 0.1).powi(2)).exp();
+        // The palette in rainbow order, so neighbours blend without going muddy.
+        const ORDER: [usize; 5] = [0, 2, 3, 1, 4];
+        let x = (depth * 2.2 - self.drift).rem_euclid(ORDER.len() as f32);
+        let i = x as usize % ORDER.len();
+        let color = mix(SERIES[ORDER[i]], SERIES[ORDER[(i + 1) % ORDER.len()]], x.fract());
+        (color, self.amount * (0.40 * filled + 0.22 * crest))
+    }
+}
+
 /// Full-window colour wash: a dark base lit from two corners.
-pub fn backdrop(p: &Painter, rect: Rect, hue: Color32, strength: f32) {
-    const N: u32 = 28;
+pub fn backdrop(p: &Painter, rect: Rect, hue: Color32, strength: f32, sweep: Option<Sweep>) {
+    // Finer while sweeping, so the moving edge stays smooth.
+    let n: u32 = if sweep.is_some() { 56 } else { 28 };
     let mut mesh = Mesh::default();
     let glow = |u: f32, v: f32, cx: f32, cy: f32, r: f32| {
         let d = ((u - cx).powi(2) + (v - cy).powi(2)) / (r * r);
         (-d * 2.2).exp()
     };
-    for y in 0..=N {
-        for x in 0..=N {
-            let (u, v) = (x as f32 / N as f32, y as f32 / N as f32);
+    for y in 0..=n {
+        for x in 0..=n {
+            let (u, v) = (x as f32 / n as f32, y as f32 / n as f32);
             let light = 0.62 * glow(u, v, 0.98, -0.05, 0.85) + 0.30 * glow(u, v, 0.1, 1.1, 0.7);
-            mesh.colored_vertex(rect.lerp_inside(vec2(u, v)), mix(BASE, hue, light * strength));
+            let mut color = mix(BASE, hue, light * strength);
+            if let Some((tint, cover)) = sweep.as_ref().map(|s| s.at(u, v)) {
+                color = mix(color, tint, cover * strength);
+            }
+            mesh.colored_vertex(rect.lerp_inside(vec2(u, v)), color);
         }
     }
-    for y in 0..N {
-        for x in 0..N {
-            let i = y * (N + 1) + x;
-            mesh.add_triangle(i, i + 1, i + N + 1);
-            mesh.add_triangle(i + 1, i + N + 2, i + N + 1);
+    for y in 0..n {
+        for x in 0..n {
+            let i = y * (n + 1) + x;
+            mesh.add_triangle(i, i + 1, i + n + 1);
+            mesh.add_triangle(i + 1, i + n + 2, i + n + 1);
         }
     }
     p.add(mesh);
